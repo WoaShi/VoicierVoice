@@ -102,8 +102,10 @@ jobs:
           $tagBody = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
           $bodyPath = Join-Path $env:RUNNER_TEMP "release_body.md"
           [System.IO.File]::WriteAllText($bodyPath, $tagBody, [System.Text.UTF8Encoding]::new($false))
+          $isPrerelease = if ($tag -match '-') { 'true' } else { 'false' }
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_TAG=$tag"
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_BODY_PATH=$bodyPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "IS_PRERELEASE=$isPrerelease"
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -130,6 +132,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: VoicierVoice ${{ env.RELEASE_TAG }}
           body_path: ${{ env.RELEASE_BODY_PATH }}
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

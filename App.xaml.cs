@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows;
+using System.Windows.Interop;
 using Microsoft.ML.OnnxRuntime;
 using VoiceLockStudio.Services;
 using VoiceLockStudio.Services.Localization;
@@ -11,6 +13,12 @@ namespace VoiceLockStudio;
 
 public partial class App : Application
 {
+    private const string SingleInstanceMutexName = @"Local\VoicierVoice.SingleInstance.Mutex";
+    private const string SingleInstanceActivateEventName = @"Local\VoicierVoice.SingleInstance.ActivateEvent";
+
+    private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _activateEvent;
+    private RegisteredWaitHandle? _activateWaitRegistration;
     private VoiceLockController? _controller;
     private MainViewModel? _viewModel;
     private TrayIconService? _trayIconService;
@@ -28,6 +36,46 @@ public partial class App : Application
             Shutdown(exitCode);
             return;
         }
+
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            try
+            {
+                using EventWaitHandle existingEvent = EventWaitHandle.OpenExisting(SingleInstanceActivateEventName);
+                existingEvent.Set();
+            }
+            catch
+            {
+                // Ignore if primary instance is still tearing down or starting up.
+            }
+
+            try
+            {
+                _singleInstanceMutex.Dispose();
+            }
+            catch
+            {
+                // Ignore cleanup failure.
+            }
+            _singleInstanceMutex = null;
+            Shutdown(0);
+            return;
+        }
+
+        _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, SingleInstanceActivateEventName);
+        _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+            _activateEvent,
+            static (state, timedOut) =>
+            {
+                if (!timedOut && state is App app && !app._isExiting)
+                {
+                    app.Dispatcher.BeginInvoke(app.ShowMainWindow);
+                }
+            },
+            this,
+            Timeout.Infinite,
+            executeOnlyOnce: false);
 
         _controller = new VoiceLockController();
         AppStrings.Current.SetLanguage(_controller.Settings.Language);
@@ -132,7 +180,7 @@ public partial class App : Application
 
     private void ShowMainWindow()
     {
-        if (_mainWindow is null)
+        if (_mainWindow is null || _isExiting)
         {
             return;
         }
@@ -145,6 +193,19 @@ public partial class App : Application
         if (_mainWindow.WindowState == WindowState.Minimized)
         {
             _mainWindow.WindowState = WindowState.Normal;
+        }
+
+        IntPtr hwnd = new WindowInteropHelper(_mainWindow).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            NativeMethods.ShowWindow(hwnd, NativeMethods.SwRestore);
+            NativeMethods.SetForegroundWindow(hwnd);
+        }
+
+        if (!_mainWindow.IsActive)
+        {
+            _mainWindow.Topmost = true;
+            _mainWindow.Topmost = false;
         }
 
         _mainWindow.Activate();
@@ -172,6 +233,11 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         AppStrings.Current.LanguageChanged -= OnLanguageChanged;
+
+        _activateWaitRegistration?.Unregister(null);
+        _activateWaitRegistration = null;
+        _activateEvent?.Dispose();
+        _activateEvent = null;
 
         if (_viewModel is not null)
         {
@@ -201,13 +267,38 @@ public partial class App : Application
             }
         }
 
+        if (_singleInstanceMutex is not null)
+        {
+            try
+            {
+                _singleInstanceMutex.ReleaseMutex();
+            }
+            catch
+            {
+                // Ignore if mutex ownership was already released.
+            }
+
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+        }
+
         base.OnExit(e);
     }
 
     private static class NativeMethods
     {
+        public const int SwRestore = 9;
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     }
 
     private static bool IsSelfTestRequested(string[] args)

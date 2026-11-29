@@ -75,6 +75,10 @@ public sealed class AppSettings
     public bool LaunchOnStartupEnabled { get; set; }
     public bool PipelineActive { get; set; }
 
+    public bool CommUserscriptInstalled { get; set; }
+    public string? PreferredCommBrowserPath { get; set; }
+    public string? SelectedCommOutputDeviceId { get; set; }
+
     public static string GetAppDataDirectory() =>
         Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -111,7 +115,10 @@ public sealed class AppSettings
         ThemePreference = ThemePreference,
         MinimizeToTrayEnabled = MinimizeToTrayEnabled,
         LaunchOnStartupEnabled = LaunchOnStartupEnabled,
-        PipelineActive = PipelineActive
+        PipelineActive = PipelineActive,
+        CommUserscriptInstalled = CommUserscriptInstalled,
+        PreferredCommBrowserPath = PreferredCommBrowserPath,
+        SelectedCommOutputDeviceId = SelectedCommOutputDeviceId
     };
 
     public static AppSettings Load(string? path = null)

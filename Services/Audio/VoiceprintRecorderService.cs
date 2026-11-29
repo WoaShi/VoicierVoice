@@ -260,8 +260,16 @@ public sealed class VoiceprintRecorderService : IDisposable
 
             wasapiOut.PlaybackStopped += (_, _) =>
             {
-                StopPlayback();
-                PlaybackStopped?.Invoke(this, EventArgs.Empty);
+                bool isCurrent;
+                lock (_sync)
+                {
+                    isCurrent = ReferenceEquals(_playbackOut, wasapiOut);
+                }
+                if (isCurrent)
+                {
+                    StopPlayback();
+                    PlaybackStopped?.Invoke(this, EventArgs.Empty);
+                }
             };
 
             wasapiOut.Init(provider);

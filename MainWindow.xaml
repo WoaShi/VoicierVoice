@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:models="clr-namespace:VoiceLockStudio.Models"
         xmlns:loc="clr-namespace:VoiceLockStudio.Services.Localization"
         xmlns:controls="clr-namespace:VoiceLockStudio.Controls"
         xmlns:views="clr-namespace:VoiceLockStudio.Views"
@@ -81,6 +82,80 @@
                                  Checked="OnNavItemChecked"
                                  IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=Voiceprint}"
                                  Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=NavVoiceprintTitle}" />
+
+                    <!-- Expandable Voice Comm Denoising Section (Hidden by Default; Click Tab to Expand/Collapse) -->
+                    <StackPanel>
+                        <RadioButton GroupName="MainNavigationGroup"
+                                     Style="{StaticResource NavigationRailExpandableParentStyle}"
+                                     Tag="&#xE7F6;"
+                                     Checked="OnNavItemChecked"
+                                     Command="{Binding ToggleVoiceCommNavCommand}"
+                                     IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceComm, Mode=TwoWay}"
+                                     Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=NavVoiceCommTitle}" />
+
+                        <Border x:Name="VoiceCommSubMenuHost"
+                                ClipToBounds="True"
+                                Height="0"
+                                Opacity="0"
+                                Visibility="Collapsed">
+                            <StackPanel x:Name="VoiceCommSubMenuPanel">
+                                <StackPanel.RenderTransform>
+                                    <TranslateTransform x:Name="VoiceCommSubMenuTranslate" Y="-8" />
+                                </StackPanel.RenderTransform>
+                                <RadioButton GroupName="MainNavigationGroup"
+                                             Style="{StaticResource NavigationRailSubItemStyle}"
+                                             Checked="OnNavItemChecked"
+                                             Command="{Binding SelectVoiceCommPlatformCommand}"
+                                             CommandParameter="{x:Static models:VoiceCommPlatform.Oopz}"
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommOopz}"
+                                             Content="Oopz" />
+                                <RadioButton GroupName="MainNavigationGroup"
+                                             Style="{StaticResource NavigationRailSubItemStyle}"
+                                             Checked="OnNavItemChecked"
+                                             Command="{Binding SelectVoiceCommPlatformCommand}"
+                                             CommandParameter="{x:Static models:VoiceCommPlatform.Kook}"
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommKook}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="KOOK" VerticalAlignment="Center" />
+                                        <Border Margin="6,0,0,0"
+                                                Padding="4,0.5"
+                                                CornerRadius="3.5"
+                                                VerticalAlignment="Center"
+                                                Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                                BorderThickness="0">
+                                            <TextBlock Text="Beta"
+                                                       FontSize="8.5"
+                                                       FontWeight="Medium"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       VerticalAlignment="Center" />
+                                        </Border>
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton GroupName="MainNavigationGroup"
+                                             Style="{StaticResource NavigationRailSubItemStyle}"
+                                             Checked="OnNavItemChecked"
+                                             Command="{Binding SelectVoiceCommPlatformCommand}"
+                                             CommandParameter="{x:Static models:VoiceCommPlatform.Discord}"
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommDiscord}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="Discord" VerticalAlignment="Center" />
+                                        <Border Margin="6,0,0,0"
+                                                Padding="4,0.5"
+                                                CornerRadius="3.5"
+                                                VerticalAlignment="Center"
+                                                Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                                BorderThickness="0">
+                                            <TextBlock Text="Beta"
+                                                       FontSize="8.5"
+                                                       FontWeight="Medium"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       VerticalAlignment="Center" />
+                                        </Border>
+                                    </StackPanel>
+                                </RadioButton>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
 
                     <RadioButton GroupName="MainNavigationGroup"
                                  Style="{StaticResource NavigationRailItemStyle}"
@@ -171,7 +246,10 @@
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
                           Padding="28,20">
-                <Grid MaxWidth="860">
+                <Grid x:Name="PageContentHost" MaxWidth="860">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="PageContentTranslate" Y="0" />
+                    </Grid.RenderTransform>
                     <views:PipelineView>
                         <views:PipelineView.Style>
                             <Style TargetType="views:PipelineView">
@@ -197,6 +275,19 @@
                             </Style>
                         </views:VoiceprintView.Style>
                     </views:VoiceprintView>
+
+                    <views:VoiceCommView DataContext="{Binding VoiceComm}">
+                        <views:VoiceCommView.Style>
+                            <Style TargetType="views:VoiceCommView">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding DataContext.IsVoiceCommSectionActive, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </views:VoiceCommView.Style>
+                    </views:VoiceCommView>
 
                     <views:ComputeView>
                         <views:ComputeView.Style>

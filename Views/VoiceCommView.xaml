@@ -1,0 +1,816 @@
+<UserControl x:Class="VoiceLockStudio.Views.VoiceCommView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:loc="clr-namespace:VoiceLockStudio.Services.Localization"
+             xmlns:vm="clr-namespace:VoiceLockStudio.ViewModels">
+    <Grid x:Name="VoiceCommRootHost">
+        <Grid.RenderTransform>
+            <TranslateTransform x:Name="VoiceCommRootTranslate" Y="0" />
+        </Grid.RenderTransform>
+
+        <!-- ============================================================ -->
+        <!-- 1. Overview Mode (WPF Gallery 3-Col Platforms & Browsers)    -->
+        <!-- ============================================================ -->
+        <StackPanel Visibility="{Binding IsOverviewMode, Converter={StaticResource BoolToVisibilityConverter}}">
+            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommPageTitle}"
+                       Style="{StaticResource GalleryPageTitleTextStyle}"
+                       FontSize="26" />
+            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommPlatformSubtitle}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                       Margin="0,4,0,18" />
+
+            <!-- Platforms 3-Column Grid (Logo Left + Name Only Right) -->
+            <ItemsControl ItemsSource="{Binding PlatformCards}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <UniformGrid Columns="3" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:CommPlatformCardItem}">
+                        <Button Style="{StaticResource GalleryTileButtonStyle}"
+                                Margin="0,0,12,12"
+                                Command="{Binding DataContext.SelectPlatformCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding Platform}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <Border Grid.Column="0"
+                                        Width="40"
+                                        Height="40"
+                                        CornerRadius="8"
+                                        ClipToBounds="True"
+                                        Margin="0,0,14,0"
+                                        VerticalAlignment="Center">
+                                    <Image Source="{Binding LogoSource}"
+                                           Width="40"
+                                           Height="40"
+                                           Stretch="UniformToFill"
+                                           RenderOptions.BitmapScalingMode="HighQuality" />
+                                </Border>
+
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding DisplayName}"
+                                               FontSize="15"
+                                               FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
+                                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                               VerticalAlignment="Center" />
+                                    <Border Margin="6,0,0,0"
+                                            Padding="5,1"
+                                            CornerRadius="4"
+                                            VerticalAlignment="Center"
+                                            Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                            BorderThickness="0"
+                                            Visibility="{Binding IsBeta, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <TextBlock Text="Beta"
+                                                   FontSize="9.5"
+                                                   FontWeight="Medium"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- Browser Extension Installation Section -->
+            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserSectionTitle}"
+                       Style="{StaticResource GalleryPageTitleTextStyle}"
+                       FontSize="20"
+                       Margin="0,24,0,0" />
+            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserSectionSubtitle}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                       Margin="0,4,0,16" />
+
+            <!-- Empty Browsers Fallback -->
+            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommNoSupportedBrowsers}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                       Margin="0,6,0,0"
+                       Visibility="{Binding HasNoSupportedBrowsers, Converter={StaticResource BoolToVisibilityConverter}}" />
+
+            <!-- Installed Browsers 3-Column Grid -->
+            <ItemsControl ItemsSource="{Binding DetectedBrowsers}"
+                          Visibility="{Binding HasNoSupportedBrowsers, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <UniformGrid Columns="3" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:CommBrowserCardViewModel}">
+                        <Button Style="{StaticResource GalleryTileButtonStyle}"
+                                Margin="0,0,12,12"
+                                Command="{Binding DataContext.SelectBrowserCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <Grid Grid.Column="0"
+                                      Width="36"
+                                      Height="36"
+                                      Margin="0,0,14,0"
+                                      VerticalAlignment="Center">
+                                    <Image Source="{Binding Icon}"
+                                           Width="32"
+                                           Height="32"
+                                           Stretch="Uniform"
+                                           RenderOptions.BitmapScalingMode="HighQuality"
+                                           Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                    <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                               Text="&#xE774;"
+                                               FontSize="22"
+                                               Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}" />
+                                </Grid>
+
+                                <TextBlock Grid.Column="1"
+                                           Text="{Binding DisplayName}"
+                                           FontSize="14.5"
+                                           FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
+
+        <!-- ============================================================ -->
+        <!-- 2. Browser Extension Setup Mode                              -->
+        <!-- ============================================================ -->
+        <StackPanel Visibility="{Binding IsBrowserSetupMode, Converter={StaticResource BoolToVisibilityConverter}}">
+            <Grid Margin="0,0,0,18">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="{Binding SelectedBrowser.Icon}"
+                           Width="32"
+                           Height="32"
+                           Stretch="Uniform"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           Margin="0,0,12,0"
+                           VerticalAlignment="Center" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SelectedBrowser.DisplayName}"
+                                   Style="{StaticResource GalleryPageTitleTextStyle}"
+                                   FontSize="22" />
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserSetupSubtitle}"
+                                   FontSize="13"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Margin="0,2,0,0" />
+                    </StackPanel>
+                </StackPanel>
+
+                <Button Grid.Column="1"
+                        Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBackButton}"
+                        Command="{Binding BackToOverviewCommand}"
+                        Padding="16,7"
+                        VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- Step 1 Card: Install Tampermonkey -->
+            <Border Style="{StaticResource GalleryCardStyle}" Margin="0,0,0,12">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserStep1Desc}"
+                               FontSize="13.5"
+                               VerticalAlignment="Center"
+                               Margin="0,0,16,0" />
+
+                    <Grid Grid.Column="1">
+                        <!-- Missing: Interactive Button -->
+                        <Button Style="{StaticResource AccentPrimaryButtonStyle}"
+                                Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommInstallTampermonkeyButton}"
+                                Command="{Binding InstallTampermonkeyCommand}"
+                                Visibility="{Binding IsSelectedBrowserTampermonkeyMissing, Converter={StaticResource BoolToVisibilityConverter}}" />
+
+                        <!-- Installed: Disabled + Checkmark -->
+                        <Button IsEnabled="False"
+                                Padding="16,9"
+                                Visibility="{Binding IsSelectedBrowserTampermonkeyInstalled, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                           Text="&#xE73E;"
+                                           FontSize="13"
+                                           Foreground="{DynamicResource SystemFillColorSuccessBrush}"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,7,0" />
+                                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommTampermonkeyInstalledLabel}"
+                                           FontSize="13.5"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- Step 2 Card: Install VoicierVoice Userscript -->
+            <Border Style="{StaticResource GalleryCardStyle}" Margin="0,0,0,14">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserStep2Desc}"
+                               FontSize="13.5"
+                               VerticalAlignment="Center"
+                               Margin="0,0,16,0" />
+
+                    <Button Grid.Column="1"
+                            Style="{StaticResource AccentPrimaryButtonStyle}"
+                            Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommInstallScriptButton}"
+                            Command="{Binding InstallVoicierScriptCommand}"
+                            IsEnabled="{Binding IsSelectedBrowserTampermonkeyInstalled}" />
+                </Grid>
+            </Border>
+
+            <Border Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="16,12"
+                    Margin="0,0,0,12"
+                    Visibility="{Binding SelectedBrowserNeedsMv3Help, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                               Text="&#xE7BA;"
+                               FontSize="15"
+                               Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommChromiumMv3Warning}"
+                               FontSize="12.5"
+                               LineHeight="18"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,14,0" />
+                    <Button Grid.Column="2"
+                            Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommOpenExtensionsPageButton}"
+                            Command="{Binding OpenBrowserExtensionsPageCommand}"
+                            Padding="12,6"
+                            VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Integrated Browser Activation & Setup Steps -->
+            <Border Style="{StaticResource GalleryGuidanceCardStyle}" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserGuideTitle}"
+                               FontSize="14"
+                               FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=HeadingFontWeight}"
+                               Margin="0,0,0,8" />
+
+                    <StackPanel Visibility="{Binding IsSelectedBrowserChromium, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserChromiumGuideStep1}"
+                                   FontSize="12.5"
+                                   LineHeight="18"
+                                   TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Margin="0,0,0,4" />
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserChromiumGuideStep2}"
+                                   FontSize="12.5"
+                                   LineHeight="18"
+                                   TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Margin="0,0,0,4" />
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserChromiumGuideStep3}"
+                                   FontSize="12.5"
+                                   LineHeight="18"
+                                   TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                        <Button Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommOpenExtensionsPageButton}"
+                                Command="{Binding OpenBrowserExtensionsPageCommand}"
+                                Padding="12,6"
+                                Margin="0,10,0,0"
+                                HorizontalAlignment="Left"
+                                Visibility="{Binding ShowSelectedBrowserExtensionsButton, Converter={StaticResource BoolToVisibilityConverter}}" />
+                    </StackPanel>
+
+                    <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBrowserFirefoxGuideBody}"
+                               FontSize="12.5"
+                               LineHeight="18"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Visibility="{Binding IsSelectedBrowserFirefox, Converter={StaticResource BoolToVisibilityConverter}}" />
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource GalleryGuidanceCardStyle}"
+                    Visibility="{Binding IsScriptReadyForSelectedBrowser, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                               Text="&#xE73E;"
+                               FontSize="14"
+                               Foreground="{DynamicResource SystemFillColorSuccessBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0"
+                               Visibility="{Binding IsSelectedBrowserItselfReady, Converter={StaticResource BoolToVisibilityConverter}}" />
+                    <TextBlock Grid.Column="0"
+                               FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                               Text="&#xE946;"
+                               FontSize="14"
+                               Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0"
+                               Visibility="{Binding IsSelectedBrowserItselfReady, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding ScriptReadyHintText}"
+                               FontSize="13"
+                               LineHeight="18"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+        </StackPanel>
+
+        <!-- ============================================================ -->
+        <!-- 3. Blank Centered State: Script Not Installed                -->
+        <!-- ============================================================ -->
+        <Grid MinHeight="460"
+              Visibility="{Binding IsRequirePluginMode, Converter={StaticResource BoolToVisibilityConverter}}">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommRequirePluginText}"
+                           FontSize="17"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                           HorizontalAlignment="Center" />
+                <Button Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBackButton}"
+                        Command="{Binding BackToOverviewCommand}"
+                        Padding="22,8"
+                        Margin="0,18,0,0"
+                        HorizontalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+
+        <!-- ============================================================ -->
+        <!-- 4. Blank Centered State: Waiting for Voice Channel           -->
+        <!-- ============================================================ -->
+        <Grid MinHeight="460"
+              Visibility="{Binding IsWaitingChannelMode, Converter={StaticResource BoolToVisibilityConverter}}">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="560">
+                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommWaitingChannelText}"
+                           FontSize="17"
+                           Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                           HorizontalAlignment="Center" />
+                <Button Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBackButton}"
+                        Command="{Binding BackToOverviewCommand}"
+                        Padding="22,8"
+                        Margin="0,18,0,0"
+                        HorizontalAlignment="Center" />
+
+                <!-- Connected Bridge Status Pill -->
+                <Border CornerRadius="6"
+                        Padding="12,7"
+                        Margin="0,20,0,0"
+                        HorizontalAlignment="Center"
+                        Background="{DynamicResource SystemFillColorSuccessBackgroundBrush}"
+                        Visibility="{Binding IsSelectedPlatformConnected, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                   Text="&#xE73E;"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource SystemFillColorSuccessBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,7,0" />
+                        <TextBlock Text="{Binding WaitingConnectionHintText}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Disconnected Diagnostic Card (MV3 / Refresh Guidance) -->
+                <Border Background="{DynamicResource SystemFillColorCautionBackgroundBrush}"
+                        BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="16,12"
+                        Margin="0,20,0,0"
+                        Visibility="{Binding IsSelectedPlatformDisconnected, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                       Text="&#xE7BA;"
+                                       FontSize="14"
+                                       Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                       VerticalAlignment="Top"
+                                       Margin="0,2,8,0" />
+                            <TextBlock Text="{Binding WaitingConnectionHintText}"
+                                       FontSize="12.5"
+                                       LineHeight="18"
+                                       TextWrapping="Wrap"
+                                       MaxWidth="480"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                            <Button Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommOpenExtensionsPageButton}"
+                                    Command="{Binding OpenBrowserExtensionsPageCommand}"
+                                    Padding="12,6"
+                                    Margin="0,0,10,0"
+                                    Visibility="{Binding ShowWaitingExtensionsButton, Converter={StaticResource BoolToVisibilityConverter}}" />
+                            <Button Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommUpdateScriptButton}"
+                                    Command="{Binding ReinstallUserscriptCommand}"
+                                    Padding="12,6" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- ============================================================ -->
+        <!-- 5. Active Voice Channel: Per-Speaker List & 3-Stage Denoise  -->
+        <!-- ============================================================ -->
+        <StackPanel Visibility="{Binding IsActiveChannelMode, Converter={StaticResource BoolToVisibilityConverter}}">
+            <Border Style="{StaticResource GalleryCardStyle}" Margin="0,0,0,14">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0"
+                            Width="36"
+                            Height="36"
+                            CornerRadius="8"
+                            ClipToBounds="True"
+                            Margin="0,0,12,0"
+                            VerticalAlignment="Center">
+                        <Image Source="{Binding SelectedPlatformCard.LogoSource}"
+                               Width="36"
+                               Height="36"
+                               Stretch="UniformToFill"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding SelectedPlatformCard.DisplayName}"
+                                       FontSize="16"
+                                       FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
+                                       VerticalAlignment="Center" />
+                            <Border Margin="6,0,0,0"
+                                    Padding="5,1"
+                                    CornerRadius="4"
+                                    VerticalAlignment="Center"
+                                    Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                                    BorderThickness="0"
+                                    Visibility="{Binding SelectedPlatformCard.IsBeta, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <TextBlock Text="Beta"
+                                           FontSize="9.5"
+                                           FontWeight="Medium"
+                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           VerticalAlignment="Center" />
+                            </Border>
+                            <TextBlock Text=" · "
+                                       FontSize="14"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding ActiveChannelDisplayName}"
+                                       FontSize="14"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Margin="0,2,0,0">
+                            <Run Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommActiveSpeakerCountPrefix, Mode=OneWay}" />
+                            <Run Text=": " />
+                            <Run Text="{Binding ActiveSpeakerCount, Mode=OneWay}" />
+                        </TextBlock>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommOutputDeviceLabel}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <ComboBox Width="210"
+                                  ItemsSource="{Binding CommOutputDevices}"
+                                  SelectedItem="{Binding SelectedCommOutputDevice, Mode=TwoWay}"
+                                  ItemTemplate="{StaticResource RenderDeviceItemTemplate}"
+                                  VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <Button Grid.Column="3"
+                            Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommBackButton}"
+                            Command="{Binding BackToOverviewCommand}"
+                            Padding="14,6"
+                            VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Empty Active Channel Hint (joined alone before friends join/speak) -->
+            <Border Style="{StaticResource GalleryGuidanceCardStyle}"
+                    Margin="0,0,0,12"
+                    Visibility="{Binding HasNoActiveSpeakersInChannel, Converter={StaticResource BoolToVisibilityConverter}}">
+                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommChannelEmptySpeakersHint}"
+                           FontSize="13.5"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                           HorizontalAlignment="Center"
+                           Margin="0,14" />
+            </Border>
+
+            <!-- Per-Speaker Rows -->
+            <ItemsControl ItemsSource="{Binding Speakers}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:CommSpeakerItemViewModel}">
+                        <Border Style="{StaticResource GallerySettingsRowStyle}" Margin="0,0,0,10">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Top Row: Avatar, Name, Meter, Volume Slider -->
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Circular Avatar with Speaking Highlight -->
+                                    <Grid Grid.Column="0" Width="42" Height="42" Margin="0,0,12,0" VerticalAlignment="Center">
+                                        <Border Width="42"
+                                                Height="42"
+                                                CornerRadius="21"
+                                                Background="{DynamicResource SystemFillColorAttentionBackgroundBrush}">
+                                            <TextBlock Text="{Binding Initials}"
+                                                       FontSize="15"
+                                                       FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"
+                                                       Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}" />
+                                        </Border>
+                                        <Border Width="42"
+                                                Height="42"
+                                                CornerRadius="21"
+                                                Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                            <Border.Background>
+                                                <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill" />
+                                            </Border.Background>
+                                        </Border>
+                                        <Ellipse Width="42"
+                                                 Height="42"
+                                                 Stroke="{DynamicResource SystemFillColorSuccessBrush}"
+                                                 StrokeThickness="2"
+                                                 Visibility="{Binding IsSpeaking, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                    </Grid>
+
+                                    <!-- Name & Level Bar -->
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="{Binding DisplayName}"
+                                                   FontSize="14"
+                                                   FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <ProgressBar Style="{StaticResource RoundedLevelProgressBarStyle}"
+                                                     Minimum="0"
+                                                     Maximum="100"
+                                                     Value="{Binding LevelPercent, Mode=OneWay}"
+                                                     Height="4"
+                                                     Margin="0,6,0,0" />
+                                    </StackPanel>
+
+                                    <!-- Mute & Volume Slider -->
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource SubtleActionButtonStyle}"
+                                                Command="{Binding ToggleMuteCommand}"
+                                                Padding="7,5"
+                                                Margin="0,0,4,0">
+                                            <Grid>
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE767;"
+                                                           FontSize="14"
+                                                           Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}" />
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE74F;"
+                                                           FontSize="14"
+                                                           Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                                           Visibility="{Binding IsMuted, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                            </Grid>
+                                        </Button>
+
+                                        <Slider Width="115"
+                                                Minimum="0"
+                                                Maximum="200"
+                                                TickFrequency="10"
+                                                SmallChange="5"
+                                                LargeChange="20"
+                                                Value="{Binding VolumePercent, Mode=TwoWay}"
+                                                VerticalAlignment="Center" />
+
+                                        <TextBlock Text="{Binding VolumeText}"
+                                                   FontFamily="{StaticResource MonoFontFamily}"
+                                                   FontSize="11.5"
+                                                   Width="38"
+                                                   TextAlignment="Right"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="6,0,0,0" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Bottom Row: 3 Denoising Options (Silero-VAD, GTCRN, VoxLock) -->
+                                <Grid Grid.Row="1" Margin="54,12,0,0">
+                                    <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VadStageTitle}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
+                                                      IsChecked="{Binding VadEnabled, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
+                                                      IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
+                                        </StackPanel>
+
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoxLockStageTitle}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
+                                                      IsChecked="{Binding VoxLockEnabled, Mode=TwoWay}"
+                                                      IsEnabled="{Binding CanToggleVoxLock}"
+                                                      ToolTipService.ShowOnDisabled="True"
+                                                      ToolTip="{Binding VoxLockDisabledTooltip}" />
+                                        </StackPanel>
+                                    </WrapPanel>
+                                </Grid>
+
+                                <!-- Row 2: Fluent 2 Voiceprint Record / Live Progress / Listen + Delete Controls -->
+                                <Grid Grid.Row="2" Margin="54,10,0,0">
+                                    <!-- State A: Idle Record CTA -->
+                                    <Button HorizontalAlignment="Left"
+                                            Style="{DynamicResource AccentButtonStyle}"
+                                            Padding="14,6.5"
+                                            Command="{Binding ToggleVoiceprintRecordingCommand}"
+                                            IsEnabled="{Binding CanRecordVoiceprint}"
+                                            Visibility="{Binding ShowIdleRecordButton, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                       Text="&#xE720;"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <TextBlock Text="{Binding RecordBarText}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <!-- State B: Active 5s Recording / Enrolling Progress -->
+                                    <Grid Visibility="{Binding IsRecordingOrEnrolling, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Button Grid.Column="0"
+                                                Padding="11,5.5"
+                                                Margin="0,0,12,0"
+                                                Command="{Binding ToggleVoiceprintRecordingCommand}"
+                                                IsEnabled="{Binding CanRecordVoiceprint}">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE71A;"
+                                                           FontSize="11"
+                                                           Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,0,6,0" />
+                                                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommCancelRecordingButton}"
+                                                           FontSize="12"
+                                                           VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                            <TextBlock Text="{Binding RecordBarText}"
+                                                       FontSize="12"
+                                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <ProgressBar Style="{StaticResource RoundedLevelProgressBarStyle}"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="{Binding RecordingProgressPercent, Mode=OneWay}"
+                                                         Height="5"
+                                                         Margin="0,5,0,0" />
+                                        </StackPanel>
+
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding RecordBarPercentText}"
+                                                   FontFamily="{StaticResource MonoFontFamily}"
+                                                   FontSize="11.5"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </Grid>
+
+                                    <!-- State C: Enrolled Post-Recording Listen + Delete Buttons -->
+                                    <StackPanel Orientation="Horizontal"
+                                                HorizontalAlignment="Left"
+                                                Visibility="{Binding IsVoiceprintReady, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Button Padding="14,6.5"
+                                                Margin="0,0,8,0"
+                                                Command="{Binding ToggleListenVoiceprintCommand}"
+                                                IsEnabled="{Binding CanListenVoiceprint}"
+                                                ToolTip="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommListenVoiceprintTooltip}">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE768;"
+                                                           FontSize="12"
+                                                           Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,0,7,0"
+                                                           Visibility="{Binding IsPlayingVoiceprint, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Inverse}" />
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE71A;"
+                                                           FontSize="11.5"
+                                                           Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,0,7,0"
+                                                           Visibility="{Binding IsPlayingVoiceprint, Converter={StaticResource BoolToVisibilityConverter}}" />
+                                                <TextBlock Text="{Binding ListenButtonText}"
+                                                           FontSize="12.5"
+                                                           VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button Padding="14,6.5"
+                                                Command="{Binding DeleteVoiceprintCommand}"
+                                                ToolTip="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommDeleteVoiceprintTooltip}">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}"
+                                                           Text="&#xE74D;"
+                                                           FontSize="12.5"
+                                                           Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,0,7,0" />
+                                                <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommDeleteVoiceprintButton}"
+                                                           FontSize="12.5"
+                                                           VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
+
+    </Grid>
+</UserControl>

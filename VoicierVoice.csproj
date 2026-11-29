@@ -13,7 +13,7 @@
     <PlatformTarget Condition="'$(RuntimeIdentifier)' == 'win-x86'">x86</PlatformTarget>
     <PlatformTarget Condition="'$(PlatformTarget)' == ''">x64</PlatformTarget>
     <ApplicationIcon>Assets\Icons\VoicierVoice.ico</ApplicationIcon>
-    <Version>1.0.5</Version>
+    <Version>1.1.0-beta.1</Version>
     <Product>VoicierVoice</Product>
     <UseGpuOnnxRuntime Condition="'$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'win-x64'">true</UseGpuOnnxRuntime>
   </PropertyGroup>
@@ -36,6 +36,10 @@
     <Resource Include="Assets\Icons\VoicierVoice.png" />
     <Resource Include="Assets\Icons\VoicierVoice-bw.ico" />
     <Resource Include="Assets\Icons\VoicierVoice-bw.png" />
+    <Resource Include="Assets\Icons\Platforms\oopz.png" />
+    <Resource Include="Assets\Icons\Platforms\discord.png" />
+    <Resource Include="Assets\Icons\Platforms\kook.png" />
+    <EmbeddedResource Include="Assets\Userscripts\voiciervoice-comm.user.js" />
   </ItemGroup>
 
   <Target Name="PruneUnusedNativeProviders" AfterTargets="ComputeFilesToPublish">

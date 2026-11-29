@@ -13,11 +13,13 @@ public sealed record AudioStageOptions(
     ComputeBackend Backend = ComputeBackend.Cpu,
     VoxLockModelVariant VoxLockVariant = VoxLockModelVariant.Int8,
     float VadThreshold = 0.5f,
-    int OrtIntraOpThreads = 1,
+    int OrtIntraOpThreads = 0,
     int OrtInterOpThreads = 1,
     ulong CpuAffinityMask = 0,
     ushort ProcessorGroup = 0,
-    int VoxLockHopsPerChunk = 4)
+    int VoxLockHopsPerChunk = 4,
+    bool AutoLoadDefaultVoiceprint = true,
+    bool AllowOrtIntraOpSpinning = true)
 {
     public static AudioStageOptions CreateDefault(string? baseDirectory = null)
     {

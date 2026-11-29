@@ -162,6 +162,16 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
     public string ActiveProviderName => _chunkSessionResult?.ActiveProviderName ?? _lastActiveProviderName;
     public string? ProviderFallbackMessage => _chunkSessionResult?.FallbackMessage ?? _lastProviderFallbackMessage;
 
+    public static bool HasFp16ModelFiles(string? modelsRootDirectory)
+    {
+        string root = string.IsNullOrWhiteSpace(modelsRootDirectory)
+            ? AppContext.BaseDirectory
+            : modelsRootDirectory;
+        string v2Dir = Path.Combine(root, "Assets", "Models", "voxlock", "v2");
+        return File.Exists(Path.Combine(v2Dir, "chunk_fp16.onnx"))
+            && File.Exists(Path.Combine(v2Dir, "enroll_fp16.onnx"));
+    }
+
     public void Initialize(AudioStageOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -213,7 +223,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             Volatile.Write(ref _isInitialized, true);
 
             // Auto-load or rebuild cached voiceprint if the default raw voice WAV already exists.
-            if (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
+            if (options.AutoLoadDefaultVoiceprint && File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
             {
                 LoadOrRebuildVoiceprintCache(VoiceprintStorage.DefaultUserRawVoiceWavPath, forceRebuild: false);
             }
@@ -331,7 +341,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             ? CpuAffinityManager.CaptureCurrentOsThreadIds()
             : null;
 
-        bool allowIntraOpSpinning = options.Backend == ComputeBackend.Cpu && intraOpThreads > 1;
+        bool allowIntraOpSpinning = options.AllowOrtIntraOpSpinning && options.Backend == ComputeBackend.Cpu && intraOpThreads > 1;
         _chunkSessionResult = OnnxSessionFactory.CreateSession(
             _manifest!,
             _chunkEntry!.Filename,
@@ -582,6 +592,38 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
     }
 
+    /// <summary>
+    /// Seeds the STFT overlap tail with recent audio history (e.g., from GTCRN bypass or VAD pre-roll)
+    /// so resuming VoxLock avoids a 24 ms cold zero-padded silence dip.
+    /// </summary>
+    public void PrimeOverlapHistory(ReadOnlySpan<float> overlapSamples)
+    {
+        lock (_inferenceLock)
+        {
+            if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded))
+            {
+                return;
+            }
+
+            Array.Clear(_inBuf);
+            Array.Clear(_olaBuffer);
+            Array.Clear(_wavBuffer);
+            Array.Clear(_framesBuffer);
+            _cudaPinnedWav?.GetTensorMutableDataAsSpan<float>().Clear();
+            _cudaPinnedFrames?.GetTensorMutableDataAsSpan<float>().Clear();
+
+            if (_overlapSamples > 0 && !overlapSamples.IsEmpty)
+            {
+                int copyLen = Math.Min(_overlapSamples, overlapSamples.Length);
+                int srcStart = overlapSamples.Length - copyLen;
+                int dstStart = _overlapSamples - copyLen;
+                overlapSamples.Slice(srcStart, copyLen).CopyTo(_inBuf.AsSpan(dstStart, copyLen));
+            }
+
+            _inLen = _overlapSamples;
+        }
+    }
+
     public void UpdateCpuAffinity(ulong coreMask, ushort processorGroup = 0)
     {
         if (coreMask == 0)
@@ -714,7 +756,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
     private static int ResolveIntraOpThreads(AudioStageOptions options)
     {
-        if (options.OrtIntraOpThreads > 1)
+        if (options.OrtIntraOpThreads >= 1)
         {
             return Math.Clamp(options.OrtIntraOpThreads, 1, 8);
         }
@@ -834,6 +876,57 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
 
         return profile;
+    }
+
+    /// <summary>
+    /// Enrolls a speaker voiceprint purely in memory from raw 16 kHz mono float samples
+    /// without reading or overwriting the user's on-disk <c>user_raw_voice.wav</c> or cache files.
+    /// </summary>
+    public bool EnrollVoiceprintFromSamples(ReadOnlySpan<float> mono16kSamples)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureInitializedCore();
+            EnsureSessionLoadedLocked();
+
+            ModelManifest manifest = _manifest!;
+            ModelEntry enrollEntry = _enrollEntry!;
+            ModelAudioParams enrollAudio = enrollEntry.AudioParams ?? throw new InvalidDataException(
+                $"Model '{enrollEntry.Filename}' is missing audio_params.");
+
+            int enrollSampleRate = enrollAudio.SampleRate > 0 ? enrollAudio.SampleRate : _sampleRate;
+            int minEnrollSamples = enrollAudio.MinEnrollSamples ?? 48000;
+            int fbankHop = enrollAudio.FbankHopLengthSamples ?? 160;
+
+            if (mono16kSamples.Length < Math.Min(enrollSampleRate, minEnrollSamples))
+            {
+                return false;
+            }
+
+            float[] sourceCopy = mono16kSamples.ToArray();
+            float[] enrollWindow = SelectLoudestOrPadWindow(sourceCopy, minEnrollSamples, fbankHop, enrollSampleRate);
+            (float[] enrollNData, float[] kData, float[] vData) = RunEnrollmentModel(manifest, enrollEntry, enrollWindow);
+
+            lock (_inferenceLock)
+            {
+                if (_disposed || !Volatile.Read(ref _isSessionLoaded))
+                {
+                    return false;
+                }
+
+                enrollNData.AsSpan().CopyTo(_enrollNBuffer);
+                kData.AsSpan().CopyTo(_kBuffer);
+                vData.AsSpan().CopyTo(_vBuffer);
+                RefreshCudaIoBindings();
+                Volatile.Write(ref _currentVoiceprint, null);
+                Volatile.Write(ref _hasEnrolledVoiceprint, true);
+            }
+
+            return true;
+        }
     }
 
     private (float[] EnrollN, float[] K, float[] V) RunEnrollmentModel(ModelManifest manifest, ModelEntry enrollEntry, float[] enrollWindow)
@@ -1442,53 +1535,185 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         writer.Flush();
     }
 
-    private static float[] SelectLoudestOrPadWindow(
+    internal static float[] SelectLoudestOrPadWindow(
         float[] mono16k,
         int targetSamples,
         int frameHop,
         int sampleRate)
     {
         float[] window = new float[targetSamples];
-        if (mono16k.Length <= targetSamples)
+        if (mono16k.Length == 0 || targetSamples <= 0 || frameHop <= 0)
         {
-            mono16k.AsSpan().CopyTo(window);
             return window;
         }
 
-        int searchSamples = Math.Min(mono16k.Length, MaxEnrollSearchSeconds * sampleRate);
-        int numFrames = searchSamples / frameHop;
-        int framesInWindow = targetSamples / frameHop;
-
-        if (numFrames <= framesInWindow)
+        int searchSamples = Math.Min(mono16k.Length, MaxEnrollSearchSeconds * Math.Max(1, sampleRate));
+        int totalFrames = searchSamples / frameHop;
+        if (totalFrames == 0)
         {
-            mono16k.AsSpan(0, targetSamples).CopyTo(window);
+            int copyCount = Math.Min(mono16k.Length, targetSamples);
+            mono16k.AsSpan(0, copyCount).CopyTo(window);
             return window;
         }
 
-        double[] frameEnergy = new double[numFrames];
-        for (int f = 0; f < numFrames; f++)
+        double[] frameRms = new double[totalFrames];
+        double[] framePeak = new double[totalFrames];
+        double peakRms = 0.0;
+        for (int f = 0; f < totalFrames; f++)
         {
             int start = f * frameHop;
             double energy = 0.0;
+            double maxAbs = 0.0;
             for (int i = 0; i < frameHop; i++)
             {
                 double s = mono16k[start + i];
                 energy += s * s;
+                double abs = Math.Abs(s);
+                if (abs > maxAbs)
+                {
+                    maxAbs = abs;
+                }
             }
-            frameEnergy[f] = energy;
+            double rms = Math.Sqrt(energy / frameHop);
+            frameRms[f] = rms;
+            framePeak[f] = maxAbs;
+            if (rms > peakRms)
+            {
+                peakRms = rms;
+            }
+        }
+
+        // Trim leading and trailing silence when active speech span is at least 0.5 seconds.
+        ReadOnlySpan<float> trimmed = mono16k.AsSpan(0, searchSamples);
+        if (peakRms > 1e-4)
+        {
+            double activeThresh = Math.Max(0.005, peakRms * 0.10);
+            int firstActive = -1;
+            int lastActive = -1;
+            for (int f = 0; f < totalFrames; f++)
+            {
+                if (frameRms[f] >= activeThresh)
+                {
+                    if (firstActive < 0)
+                    {
+                        firstActive = f;
+                    }
+                    lastActive = f;
+                }
+            }
+
+            if (firstActive >= 0 && lastActive >= firstActive)
+            {
+                int trimStartFrame = Math.Max(0, firstActive - 2);
+                int trimEndFrame = Math.Min(totalFrames - 1, lastActive + 2);
+                int startSample = trimStartFrame * frameHop;
+                int endSample = Math.Min(searchSamples, (trimEndFrame + 1) * frameHop);
+                int trimmedLen = endSample - startSample;
+                if (trimmedLen >= Math.Max(frameHop, sampleRate / 2))
+                {
+                    trimmed = mono16k.AsSpan(startSample, trimmedLen);
+                }
+            }
+        }
+
+        if (trimmed.Length == 0)
+        {
+            return window;
+        }
+
+        // Short enrollment (< targetSamples): cosine-crossfaded circular tiling instead of zero-padding,
+        // avoiding zero-frame contamination of enroll_n and attention K/V tensors.
+        if (trimmed.Length <= targetSamples)
+        {
+            int len = trimmed.Length;
+            trimmed.CopyTo(window.AsSpan(0, len));
+            int written = len;
+
+            if (len < 64)
+            {
+                while (written < targetSamples)
+                {
+                    int take = Math.Min(len, targetSamples - written);
+                    trimmed.Slice(0, take).CopyTo(window.AsSpan(written, take));
+                    written += take;
+                }
+                return window;
+            }
+
+            while (written < targetSamples)
+            {
+                int fade = Math.Min(320, Math.Min(written, len / 2));
+                int fadeStart = written - fade;
+                for (int i = 0; i < fade; i++)
+                {
+                    float alpha = 0.5f - 0.5f * MathF.Cos(MathF.PI * (i + 1) / (fade + 1));
+                    window[fadeStart + i] = window[fadeStart + i] * (1f - alpha) + trimmed[i] * alpha;
+                }
+
+                int remainingBody = len - fade;
+                int copyBody = Math.Min(remainingBody, targetSamples - written);
+                if (copyBody > 0)
+                {
+                    trimmed.Slice(fade, copyBody).CopyTo(window.AsSpan(written, copyBody));
+                    written += copyBody;
+                }
+            }
+
+            return window;
+        }
+
+        // Long enrollment (> targetSamples): select the cleanest, most speech-active window while
+        // suppressing transient clipping/cough spikes.
+        int framesInWindow = targetSamples / frameHop;
+        if (totalFrames <= framesInWindow)
+        {
+            trimmed.Slice(0, targetSamples).CopyTo(window);
+            return window;
+        }
+
+        double[] sortedRms = (double[])frameRms.Clone();
+        Array.Sort(sortedRms);
+        double p15 = sortedRms[Math.Clamp((int)(totalFrames * 0.15), 0, totalFrames - 1)];
+        double p75 = sortedRms[Math.Clamp((int)(totalFrames * 0.75), 0, totalFrames - 1)];
+        double noiseFloor = Math.Min(Math.Max(0.004, p15 * 1.8), Math.Max(0.004, peakRms * 0.25));
+        double rmsCap = Math.Max(0.15, p75 * 2.0);
+
+        double[] frameScore = new double[totalFrames];
+        double totalScore = 0.0;
+        for (int f = 0; f < totalFrames; f++)
+        {
+            double rms = frameRms[f];
+            if (rms < noiseFloor)
+            {
+                frameScore[f] = 0.0;
+                continue;
+            }
+
+            double clippedPenalty = framePeak[f] >= 0.98 ? 0.25 : 1.0;
+            double s = Math.Min(rms, rmsCap) * clippedPenalty;
+            frameScore[f] = s;
+            totalScore += s;
+        }
+
+        if (totalScore <= 0.0)
+        {
+            for (int f = 0; f < totalFrames; f++)
+            {
+                frameScore[f] = frameRms[f] * frameRms[f];
+            }
         }
 
         double currentSum = 0.0;
         for (int f = 0; f < framesInWindow; f++)
         {
-            currentSum += frameEnergy[f];
+            currentSum += frameScore[f];
         }
 
         double bestSum = currentSum;
         int bestFrameStart = 0;
-        for (int f = framesInWindow; f < numFrames; f++)
+        for (int f = framesInWindow; f < totalFrames; f++)
         {
-            currentSum += frameEnergy[f] - frameEnergy[f - framesInWindow];
+            currentSum += frameScore[f] - frameScore[f - framesInWindow];
             if (currentSum > bestSum)
             {
                 bestSum = currentSum;

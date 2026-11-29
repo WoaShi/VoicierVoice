@@ -87,17 +87,8 @@
                                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=CpuBackendTitle}"
                                            FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
                                            FontSize="13.5"
-                                           VerticalAlignment="Center" />
-                                <Border CornerRadius="4"
-                                        Padding="6,1"
-                                        Margin="8,0,6,0"
-                                        Background="{DynamicResource SystemFillColorSuccessBackgroundBrush}"
-                                        VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=CpuBackendBadge}"
-                                               FontSize="11"
-                                               FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
-                                               Foreground="{DynamicResource SystemFillColorSuccessBrush}" />
-                                </Border>
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,6,0" />
                                 <controls:InfoHintBadge HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=CpuBackendHint}" />
                             </StackPanel>
                             <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=CpuBackendSubtitle}"

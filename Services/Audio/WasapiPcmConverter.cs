@@ -248,6 +248,10 @@ internal static class WasapiPcmConverter
         return 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SanitizeAndClamp(float sample) =>
+        float.IsFinite(sample) ? Math.Clamp(sample, -1f, 1f) : 0f;
+
     public static void WriteMonoFloats(ReadOnlySpan<float> sourceMono, WaveFormat targetFormat, Span<byte> destinationBytes)
     {
         int channels = Math.Max(1, targetFormat.Channels);
@@ -275,14 +279,15 @@ internal static class WasapiPcmConverter
                     {
                         nuint off = (nuint)f;
                         Vector<float> v = Vector.LoadUnsafe(ref srcRef, off);
-                        Vector<float> clamped = Vector.Max(vNegOne, Vector.Min(vPosOne, v));
+                        Vector<float> finite = Vector.ConditionalSelect(Vector.Equals(v, v), v, Vector<float>.Zero);
+                        Vector<float> clamped = Vector.Max(vNegOne, Vector.Min(vPosOne, finite));
                         clamped.StoreUnsafe(ref dstRef, off);
                     }
                 }
 
                 for (; f < frameCount; f++)
                 {
-                    dstFloat[f] = Math.Clamp(sourceMono[f], -1f, 1f);
+                    dstFloat[f] = SanitizeAndClamp(sourceMono[f]);
                 }
                 return;
             }
@@ -301,7 +306,8 @@ internal static class WasapiPcmConverter
                     for (; f <= limit; f += 4)
                     {
                         Vector128<float> v = Vector128.LoadUnsafe(ref srcRef, (nuint)f);
-                        Vector128<float> clamped = Vector128.Max(vNegOne, Vector128.Min(vPosOne, v));
+                        Vector128<float> finite = Vector128.ConditionalSelect(Vector128.Equals(v, v), v, Vector128<float>.Zero);
+                        Vector128<float> clamped = Vector128.Max(vNegOne, Vector128.Min(vPosOne, finite));
 
                         Vector128<float> lo;
                         Vector128<float> hi;
@@ -329,7 +335,7 @@ internal static class WasapiPcmConverter
 
                 for (; f < frameCount; f++)
                 {
-                    float sample = Math.Clamp(sourceMono[f], -1f, 1f);
+                    float sample = SanitizeAndClamp(sourceMono[f]);
                     int baseIdx = f * 2;
                     dstFloat[baseIdx] = sample;
                     dstFloat[baseIdx + 1] = sample;
@@ -339,7 +345,7 @@ internal static class WasapiPcmConverter
 
             for (int f = 0; f < frameCount; f++)
             {
-                float sample = Math.Clamp(sourceMono[f], -1f, 1f);
+                float sample = SanitizeAndClamp(sourceMono[f]);
                 int baseIdx = f * channels;
                 for (int c = 0; c < channels; c++)
                 {
@@ -353,7 +359,7 @@ internal static class WasapiPcmConverter
         {
             for (int f = 0; f < frameCount; f++)
             {
-                float clamped = Math.Clamp(sourceMono[f], -1f, 1f);
+                float clamped = SanitizeAndClamp(sourceMono[f]);
                 short pcm = (short)MathF.Round(clamped * 32767f);
                 int frameOffset = f * blockAlign;
                 for (int c = 0; c < channels; c++)
@@ -364,11 +370,32 @@ internal static class WasapiPcmConverter
             return;
         }
 
+        if (targetFormat.BitsPerSample == 24)
+        {
+            for (int f = 0; f < frameCount; f++)
+            {
+                float clamped = SanitizeAndClamp(sourceMono[f]);
+                int pcm = Math.Clamp((int)Math.Round(clamped * 8388607.0), -8388608, 8388607);
+                int frameOffset = f * blockAlign;
+                byte b0 = (byte)(pcm & 0xFF);
+                byte b1 = (byte)((pcm >> 8) & 0xFF);
+                byte b2 = (byte)((pcm >> 16) & 0xFF);
+                for (int c = 0; c < channels; c++)
+                {
+                    int off = frameOffset + c * 3;
+                    destinationBytes[off] = b0;
+                    destinationBytes[off + 1] = b1;
+                    destinationBytes[off + 2] = b2;
+                }
+            }
+            return;
+        }
+
         if (targetFormat.BitsPerSample == 32)
         {
             for (int f = 0; f < frameCount; f++)
             {
-                float clamped = Math.Clamp(sourceMono[f], -1f, 1f);
+                float clamped = SanitizeAndClamp(sourceMono[f]);
                 int pcm = (int)Math.Round(clamped * 2147483647.0);
                 int frameOffset = f * blockAlign;
                 for (int c = 0; c < channels; c++)
@@ -541,6 +568,118 @@ internal static class WasapiPcmConverter
             float c = c0 + alpha * (coeffsRow1[k] - c0);
             sum += samples[k] * c;
         }
+        return sum;
+    }
+
+    /// <summary>
+    /// Computes an arbitrary-length dot product using AVX2/NEON vectorization when available.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static float DotN(ReadOnlySpan<float> samples, ReadOnlySpan<float> coeffs)
+    {
+        int len = Math.Min(samples.Length, coeffs.Length);
+        int k = 0;
+        float sum = 0f;
+
+        if (Vector256.IsHardwareAccelerated && len >= 8)
+        {
+            ref float xRef = ref MemoryMarshal.GetReference(samples);
+            ref float cRef = ref MemoryMarshal.GetReference(coeffs);
+            var acc = Vector256<float>.Zero;
+            int limit = len - 8;
+
+            for (; k <= limit; k += 8)
+            {
+                nuint off = (nuint)k;
+                acc += Vector256.LoadUnsafe(ref xRef, off) * Vector256.LoadUnsafe(ref cRef, off);
+            }
+
+            sum += Vector256.Sum(acc);
+        }
+        else if (Vector128.IsHardwareAccelerated && len >= 4)
+        {
+            ref float xRef = ref MemoryMarshal.GetReference(samples);
+            ref float cRef = ref MemoryMarshal.GetReference(coeffs);
+            var acc = Vector128<float>.Zero;
+            int limit = len - 4;
+
+            for (; k <= limit; k += 4)
+            {
+                nuint off = (nuint)k;
+                acc += Vector128.LoadUnsafe(ref xRef, off) * Vector128.LoadUnsafe(ref cRef, off);
+            }
+
+            sum += Vector128.Sum(acc);
+        }
+
+        for (; k < len; k++)
+        {
+            sum += samples[k] * coeffs[k];
+        }
+
+        return sum;
+    }
+
+    /// <summary>
+    /// Computes an arbitrary-length linearly interpolated polyphase dot product.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    public static float DotNInterpolated(
+        ReadOnlySpan<float> samples,
+        ReadOnlySpan<float> coeffsRow0,
+        ReadOnlySpan<float> coeffsRow1,
+        float alpha)
+    {
+        int len = Math.Min(samples.Length, Math.Min(coeffsRow0.Length, coeffsRow1.Length));
+        int k = 0;
+        float sum = 0f;
+
+        if (Vector256.IsHardwareAccelerated && len >= 8)
+        {
+            ref float xRef = ref MemoryMarshal.GetReference(samples);
+            ref float c0Ref = ref MemoryMarshal.GetReference(coeffsRow0);
+            ref float c1Ref = ref MemoryMarshal.GetReference(coeffsRow1);
+            var vAlpha = Vector256.Create(alpha);
+            var acc = Vector256<float>.Zero;
+            int limit = len - 8;
+
+            for (; k <= limit; k += 8)
+            {
+                nuint off = (nuint)k;
+                var c0 = Vector256.LoadUnsafe(ref c0Ref, off);
+                var c = c0 + vAlpha * (Vector256.LoadUnsafe(ref c1Ref, off) - c0);
+                acc += Vector256.LoadUnsafe(ref xRef, off) * c;
+            }
+
+            sum += Vector256.Sum(acc);
+        }
+        else if (Vector128.IsHardwareAccelerated && len >= 4)
+        {
+            ref float xRef = ref MemoryMarshal.GetReference(samples);
+            ref float c0Ref = ref MemoryMarshal.GetReference(coeffsRow0);
+            ref float c1Ref = ref MemoryMarshal.GetReference(coeffsRow1);
+            var vAlpha = Vector128.Create(alpha);
+            var acc = Vector128<float>.Zero;
+            int limit = len - 4;
+
+            for (; k <= limit; k += 4)
+            {
+                nuint off = (nuint)k;
+                var c0 = Vector128.LoadUnsafe(ref c0Ref, off);
+                var c = c0 + vAlpha * (Vector128.LoadUnsafe(ref c1Ref, off) - c0);
+                acc += Vector128.LoadUnsafe(ref xRef, off) * c;
+            }
+
+            sum += Vector128.Sum(acc);
+        }
+
+        for (; k < len; k++)
+        {
+            float c0 = coeffsRow0[k];
+            float c = c0 + alpha * (coeffsRow1[k] - c0);
+            sum += samples[k] * c;
+        }
+
         return sum;
     }
 

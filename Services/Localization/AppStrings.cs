@@ -47,11 +47,86 @@ public sealed class AppStrings : ObservableObject
     // Sidebar Navigation Tabs
     public string NavPipelineTitle => L("主页", "Home");
     public string NavVoiceprintTitle => L("声纹", "Voiceprint");
+    public string NavVoiceCommTitle => L("语音通讯降噪", "Voice Comm Denoise");
     public string NavComputeTitle => L("占用偏好", "Usage Preference");
     public string NavOtherTitle => L("其他设置", "Other Settings");
 
+    // Voice Comm Denoise ("语音通讯降噪")
+    public string VoiceCommPageTitle => L("语音通讯降噪", "Voice Comm Denoise");
+    public string VoiceCommPlatformSubtitle => L("选择您使用的语音平台", "Select your voice communication platform");
+    public string VoiceCommBrowserSectionTitle => L("浏览器扩展安装", "Browser Extension Setup");
+    public string VoiceCommBrowserSectionSubtitle => L("请选择进行语音通信的浏览器", "Select the browser used for voice communication");
+    public string VoiceCommNoSupportedBrowsers => L("未安装任何受支持的浏览器。", "No supported browsers installed.");
+    public string VoiceCommInstallTampermonkeyButton => L("安装油猴脚本", "Install Tampermonkey");
+    public string VoiceCommTampermonkeyInstalledLabel => L("安装油猴脚本", "Install Tampermonkey");
+    public string VoiceCommInstallScriptButton => L("安装VoicierVoice脚本", "Install VoicierVoice Script");
+    public string VoiceCommBrowserSetupSubtitle => L("按顺序完成油猴扩展与 VoicierVoice 桥接脚本安装", "Complete Tampermonkey and VoicierVoice bridge userscript setup in order");
+    public string VoiceCommBrowserStep1Desc => L("第一步：安装或确认浏览器中已启用 Tampermonkey 扩展", "Step 1: Ensure Tampermonkey extension is installed in this browser");
+    public string VoiceCommBrowserStep2Desc => L("第二步：启动本地安装服务并在浏览器中确认添加 VoicierVoice 脚本", "Step 2: Launch the local installer and confirm adding the VoicierVoice script");
+    public string VoiceCommBrowserGuideTitle => L("启用与生效步骤", "Activation & Setup Steps");
+    public string VoiceCommBrowserChromiumGuideStep1 => L(
+        "1. 点击下方「打开浏览器扩展页」（或访问 edge://extensions / chrome://extensions），找到 Tampermonkey（篡改猴）→ 点击「详细信息」→ 开启「允许用户脚本」（若无该开关，请在扩展管理页打开「开发人员模式」）。",
+        "1. Click \"Open Extensions Page\" below (or open edge://extensions / chrome://extensions), find Tampermonkey -> Details -> enable \"Allow User Scripts\" (or toggle \"Developer Mode\" on the Extensions page).");
+    public string VoiceCommBrowserChromiumGuideStep2 => L(
+        "2. 点击上方「安装VoicierVoice脚本」，在弹出的油猴页面中确认安装或更新脚本。",
+        "2. Click \"Install VoicierVoice Script\" above and confirm installing or updating the script in Tampermonkey.");
+    public string VoiceCommBrowserChromiumGuideStep3 => L(
+        "3. 刷新已打开的 Oopz / KOOK / Discord 网页并进入语音频道，软件即可自动识别成员并接管降噪。",
+        "3. Refresh your Oopz / KOOK / Discord tab and join a voice channel; speakers will appear automatically.");
+    public string VoiceCommBrowserFirefoxGuideBody => L(
+        "Firefox / Zen 浏览器无需开启开发人员模式：在弹出的油猴页面确认安装脚本后，刷新 Oopz / KOOK / Discord 网页并进入语音频道即可生效。",
+        "Firefox / Zen require no Developer Mode toggle: confirm the script installation in Tampermonkey, then refresh Oopz / KOOK / Discord and join a voice channel.");
+    public string VoiceCommInstallDoneHint => L("已检测到 VoicierVoice 脚本就绪，可直接前往 Oopz / KOOK / Discord。", "VoicierVoice script detected and ready for Oopz, KOOK, and Discord.");
+    public string FormatVoiceCommInstallDoneForBrowser(string browserNames) => L(
+        $"已在 {browserNames} 中检测到 VoicierVoice 脚本就绪，可直接前往 Oopz / KOOK / Discord。",
+        $"VoicierVoice script detected in {browserNames} — ready for Oopz, KOOK, and Discord.");
+    public string FormatVoiceCommInstallDoneInOtherBrowser(string installedBrowserNames, string selectedBrowserName) =>
+        string.IsNullOrWhiteSpace(selectedBrowserName)
+            ? L($"已在 {installedBrowserNames} 中检测到 VoicierVoice 脚本就绪。",
+                $"VoicierVoice script detected in {installedBrowserNames}.")
+            : L($"已在 {installedBrowserNames} 中检测到 VoicierVoice 脚本就绪（当前所选的 {selectedBrowserName} 尚未安装）。",
+                $"VoicierVoice script detected in {installedBrowserNames} (not yet installed in {selectedBrowserName}).");
+    public string VoiceCommRequirePluginText => L("请先安装浏览器插件", "Please install the browser extension first");
+    public string VoiceCommWaitingChannelText => L("等待加入语音频道...", "Waiting to join a voice channel...");
+    public string VoiceCommBackButton => L("返回", "Back");
+    public string VoiceCommOutputDeviceLabel => L("输出耳机 / 扬声器", "Headphones / Speakers");
+    public string VoiceCommActiveSpeakerCountPrefix => L("语音频道成员", "Channel Speakers");
+    public string VoiceCommEnrollVoiceprintButton => L("采集声纹", "Enroll Voice");
+    public string VoiceCommVoiceprintEnrolledBadge => L("声纹已锁定", "Voice Locked");
+    public string VoiceCommVoiceprintBufferingFormat(double sec) => L($"采集缓存 {sec:0.0}s/3s", $"Buffering {sec:0.0}s/3s");
+    public string VoiceCommChannelDefaultName => L("语音频道", "Voice Channel");
+    public string VoiceCommRecordBarPrompt => L("点击开始录制此人 5 秒音频以激活 VoxLock", "Click to record 5s of this person's voice to activate VoxLock");
+    public string VoiceCommRecordBarEnrolling => L("正在提取声纹并激活 VoxLock...", "Extracting voiceprint & activating VoxLock...");
+    public string VoiceCommVoxLockNeedsVoiceprintTooltip => L("请先点击下方按钮录制此人 5 秒音频以激活 VoxLock", "Click the button below to record 5s of this person's voice to activate VoxLock");
+    public string FormatVoiceCommRecordingProgress(double recordedSeconds, double totalSeconds) =>
+        L($"正在随音频流录制声纹... {recordedSeconds:0.0} / {totalSeconds:0.0} 秒（点击取消）",
+          $"Recording voiceprint from stream... {recordedSeconds:0.0} / {totalSeconds:0.0} s (click to cancel)");
+    public string FormatVoiceCommRecordBarReady(string speakerName) =>
+        L($"已保存「{speakerName}」的声纹（点击重新录制 5 秒）",
+          $"Saved voiceprint for \"{speakerName}\" (click to re-record 5s)");
+    public string VoiceCommListenVoiceprintButton => L("倾听", "Listen");
+    public string VoiceCommStopListenVoiceprintButton => L("停止倾听", "Stop");
+    public string VoiceCommDeleteVoiceprintButton => L("删除", "Delete");
+    public string VoiceCommListenVoiceprintTooltip => L("倾听已录制的 5 秒声纹音频", "Listen to the saved 5s voiceprint audio");
+    public string VoiceCommDeleteVoiceprintTooltip => L("删除已保存的声纹音频并关闭 VoxLock", "Delete saved voiceprint audio and disable VoxLock");
+    public string VoiceCommCancelRecordingButton => L("取消录制", "Cancel");
+    public string VoiceCommOpenExtensionsPageButton => L("打开浏览器扩展页", "Open Extensions Page");
+    public string VoiceCommUpdateScriptButton => L("重新安装 / 更新脚本", "Reinstall / Update Script");
+    public string VoiceCommChromiumMv3Warning => L(
+        "检测到该浏览器尚未开启扩展「开发人员模式 / 允许用户脚本」，油猴 5.x 脚本将被浏览器拦截无法运行。请点击右侧按钮开启后刷新语音网页（Firefox / Zen 浏览器无需此设置）。",
+        "Developer Mode / Allow User Scripts is off in this Chromium browser, so Tampermonkey 5.x scripts are blocked. Enable it in Extensions and refresh the voice page (Firefox / Zen require no extra toggle).");
+    public string VoiceCommChannelEmptySpeakersHint => L(
+        "已加入语音频道，等待其他成员加入或发言...",
+        "Joined voice channel, waiting for other speakers...");
+    public string FormatVoiceCommBridgeConnected(string platformName) =>
+        L($"已连接到 {platformName} 网页，等待您加入语音频道...",
+          $"Connected to {platformName} web page; waiting to join a voice channel...");
+    public string FormatVoiceCommBridgeDisconnected(string platformName) =>
+        L($"未检测到浏览器脚本连接：请刷新 {platformName} 网页；若使用 Edge / Chrome（油猴 5.x），请先开启「开发人员模式 / 允许用户脚本」",
+          $"No browser script connected: refresh {platformName} page, and enable Developer Mode / Allow User Scripts if using Edge/Chrome (Tampermonkey 5.x).");
+
     // Master Switch & Telemetry
-    public string MasterSwitchTitle => L("降噪开关", "Noise Reduction");
+    public string MasterSwitchTitle => L("麦克风降噪开关", "Mic Noise Reduction");
     public string MasterSwitchTooltip => L(
         "开启或关闭实时级联降噪与声纹提取管线",
         "Start or stop the real-time cascade denoising and voiceprint isolation pipeline");
@@ -141,6 +216,9 @@ public sealed class AppStrings : ObservableObject
     public string VoxLockVariantHint => L(
         "INT8 兼顾极低延迟与日常精度；INT8 Full 提供更完整权重量化；FP16 适合 CUDA GPU 高精度推理。",
         "INT8 balances ultra-low latency and quality; INT8 Full uses full quantized weights; FP16 targets CUDA GPU precision.");
+    public string VoxLockGpuLockedTooltip => L(
+        "若要切换模型请在 占用偏好 中修改负载为CPU",
+        "To switch models, change Inference Load to CPU in Usage Preference");
     public string VoxLockLowLatencyLabel => L("16 ms 超低延迟分块", "16 ms Low-Latency Chunk");
     public string VoxLockLowLatencyHint => L(
         "将 VoxLock 分块从 32 ms 缩减至 16 ms（总延迟再降 ~24 ms）；CPU 模式自动调度至高性能 P 核，CUDA 模式同步启用低延迟缓冲。",
@@ -208,7 +286,7 @@ public sealed class AppStrings : ObservableObject
         "Runs VAD, GTCRN, and VoxLock single-threaded on pinned physical cores with zero GPU usage.");
 
     public string CudaBackendTitle => L("CUDA GPU", "CUDA GPU");
-    public string CudaBackendSubtitle => L("使用 NVIDIA 显卡运行 VoxLock 推理", "Runs VoxLock ONNX inference on NVIDIA GPU");
+    public string CudaBackendSubtitle => L("使用 NVIDIA 显卡运行 VoxLock 推理，仅限FP16模型", "Runs VoxLock ONNX inference on NVIDIA GPU (FP16 model only)");
     public string CudaBackendHint => L(
         "将 VoxLock 模型卸载至 NVIDIA CUDA 执行，轻量级 VAD 与 GTCRN 仍保留在 CPU 运行以规避小模型调度开销。",
         "Offloads VoxLock to NVIDIA CUDA while keeping lightweight VAD and GTCRN on CPU to avoid kernel launch overhead.");

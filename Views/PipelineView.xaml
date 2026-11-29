@@ -562,7 +562,9 @@
                         <ComboBox Width="195"
                                   ItemsSource="{Binding VoxLockVariants}"
                                   SelectedItem="{Binding SelectedVoxLockVariant, Mode=TwoWay}"
-                                  IsEnabled="{Binding VoxLockEnabled}"
+                                  IsEnabled="{Binding CanSelectVoxLockVariant}"
+                                  ToolTipService.ShowOnDisabled="True"
+                                  ToolTip="{Binding VoxLockVariantLockTooltip}"
                                   VerticalAlignment="Center">
                             <ComboBox.ItemTemplate>
                                 <DataTemplate>

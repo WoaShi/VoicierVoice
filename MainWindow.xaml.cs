@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -153,6 +154,7 @@ public partial class MainWindow : Window
         if (_subscribedViewModel is not null)
         {
             _subscribedViewModel.GuidanceRequested -= OnGuidanceRequested;
+            _subscribedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
             _subscribedViewModel = null;
         }
 
@@ -160,6 +162,8 @@ public partial class MainWindow : Window
         {
             _subscribedViewModel = vm;
             _subscribedViewModel.GuidanceRequested += OnGuidanceRequested;
+            _subscribedViewModel.PropertyChanged += OnViewModelPropertyChanged;
+            SyncVoiceCommSubMenuImmediate(vm.IsVoiceCommNavExpanded);
             UpdateTelemetryWindowActivity();
         }
     }
@@ -169,7 +173,123 @@ public partial class MainWindow : Window
         if (_subscribedViewModel is not null)
         {
             _subscribedViewModel.GuidanceRequested -= OnGuidanceRequested;
+            _subscribedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
             _subscribedViewModel = null;
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(MainViewModel.ActiveTab))
+        {
+            PageScrollViewer?.ScrollToHome();
+            PlayPageEntranceAnimation();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.IsVoiceCommNavExpanded) && _subscribedViewModel is not null)
+        {
+            AnimateVoiceCommSubMenu(_subscribedViewModel.IsVoiceCommNavExpanded);
+        }
+    }
+
+    private void PlayPageEntranceAnimation()
+    {
+        if (PageContentHost is null)
+        {
+            return;
+        }
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease };
+        var slideUp = new DoubleAnimation(14.0, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease };
+
+        PageContentHost.BeginAnimation(OpacityProperty, fadeIn);
+        PageContentTranslate.BeginAnimation(TranslateTransform.YProperty, slideUp);
+    }
+
+    private void SyncVoiceCommSubMenuImmediate(bool expanded)
+    {
+        if (VoiceCommSubMenuHost is null)
+        {
+            return;
+        }
+
+        VoiceCommSubMenuHost.BeginAnimation(HeightProperty, null);
+        VoiceCommSubMenuHost.BeginAnimation(OpacityProperty, null);
+        VoiceCommSubMenuTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+
+        if (expanded)
+        {
+            VoiceCommSubMenuPanel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double targetHeight = VoiceCommSubMenuPanel.DesiredSize.Height > 0
+                ? VoiceCommSubMenuPanel.DesiredSize.Height
+                : 114.0;
+            VoiceCommSubMenuHost.Visibility = Visibility.Visible;
+            VoiceCommSubMenuHost.Height = targetHeight;
+            VoiceCommSubMenuHost.Opacity = 1.0;
+            VoiceCommSubMenuTranslate.Y = 0.0;
+        }
+        else
+        {
+            VoiceCommSubMenuHost.Height = 0.0;
+            VoiceCommSubMenuHost.Opacity = 0.0;
+            VoiceCommSubMenuTranslate.Y = -8.0;
+            VoiceCommSubMenuHost.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void AnimateVoiceCommSubMenu(bool expand)
+    {
+        if (VoiceCommSubMenuHost is null)
+        {
+            return;
+        }
+
+        if (expand)
+        {
+            VoiceCommSubMenuHost.Visibility = Visibility.Visible;
+            VoiceCommSubMenuPanel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double targetHeight = VoiceCommSubMenuPanel.DesiredSize.Height > 0
+                ? VoiceCommSubMenuPanel.DesiredSize.Height
+                : 114.0;
+
+            double currentHeight = double.IsNaN(VoiceCommSubMenuHost.Height)
+                ? VoiceCommSubMenuHost.ActualHeight
+                : VoiceCommSubMenuHost.Height;
+
+            var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var heightAnim = new DoubleAnimation(currentHeight, targetHeight, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut };
+            heightAnim.Completed += (_, _) =>
+            {
+                if (_subscribedViewModel is { IsVoiceCommNavExpanded: true })
+                {
+                    VoiceCommSubMenuHost.BeginAnimation(HeightProperty, null);
+                    VoiceCommSubMenuHost.Height = double.NaN;
+                }
+            };
+
+            VoiceCommSubMenuHost.BeginAnimation(HeightProperty, heightAnim);
+            VoiceCommSubMenuHost.BeginAnimation(OpacityProperty, new DoubleAnimation(VoiceCommSubMenuHost.Opacity, 1.0, TimeSpan.FromMilliseconds(180)) { EasingFunction = easeOut });
+            VoiceCommSubMenuTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(VoiceCommSubMenuTranslate.Y, 0.0, TimeSpan.FromMilliseconds(220)) { EasingFunction = easeOut });
+        }
+        else
+        {
+            double currentHeight = double.IsNaN(VoiceCommSubMenuHost.Height) || VoiceCommSubMenuHost.Height <= 0
+                ? VoiceCommSubMenuHost.ActualHeight
+                : VoiceCommSubMenuHost.Height;
+
+            var easeInOut = new CubicEase { EasingMode = EasingMode.EaseInOut };
+            var heightAnim = new DoubleAnimation(currentHeight, 0.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeInOut };
+            heightAnim.Completed += (_, _) =>
+            {
+                if (_subscribedViewModel is { IsVoiceCommNavExpanded: false })
+                {
+                    VoiceCommSubMenuHost.Visibility = Visibility.Collapsed;
+                }
+            };
+
+            VoiceCommSubMenuHost.BeginAnimation(HeightProperty, heightAnim);
+            VoiceCommSubMenuHost.BeginAnimation(OpacityProperty, new DoubleAnimation(VoiceCommSubMenuHost.Opacity, 0.0, TimeSpan.FromMilliseconds(140)) { EasingFunction = easeInOut });
+            VoiceCommSubMenuTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(VoiceCommSubMenuTranslate.Y, -8.0, TimeSpan.FromMilliseconds(190)) { EasingFunction = easeInOut });
         }
     }
 

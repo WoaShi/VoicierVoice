@@ -8,6 +8,7 @@ using CommunityToolkit.Mvvm.Input;
 using VoiceLockStudio.Models;
 using VoiceLockStudio.Services;
 using VoiceLockStudio.Services.Audio;
+using VoiceLockStudio.Services.Comm;
 using VoiceLockStudio.Services.Localization;
 using VoiceLockStudio.Services.System;
 
@@ -17,6 +18,10 @@ public enum NavigationTab
 {
     Pipeline,
     Voiceprint,
+    VoiceComm,
+    VoiceCommOopz,
+    VoiceCommKook,
+    VoiceCommDiscord,
     Compute,
     OtherSettings
 }
@@ -134,6 +139,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private NavigationTab _activeTab = NavigationTab.Pipeline;
+
+    [ObservableProperty]
+    private bool _isVoiceCommNavExpanded;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(NavigateBackCommand))]
@@ -305,15 +313,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         DwmBackdropHelper.ThemeChanged += OnDwmThemeChanged;
 
         HydrateFromSettingsAndTopology();
+        VoiceComm = new VoiceCommViewModel(
+            new VoiceCommService(_controller),
+            tab => ActiveTab = tab);
         RefreshDevices();
         RefreshLocalizedTexts();
     }
+
+    public VoiceCommViewModel VoiceComm { get; }
 
     public ObservableCollection<AudioDeviceInfo> CaptureDevices { get; } = [];
     public ObservableCollection<AudioDeviceInfo> RenderDevices { get; } = [];
     public ObservableCollection<CpuCoreItemViewModel> CoreMatrixItems { get; } = [];
 
     public IReadOnlyList<VoxLockModelVariant> VoxLockVariants { get; } = BuildSupportedVariants();
+
+    public bool IsVoxLockVariantLockedByGpu => IsCudaBackendSelected;
+    public bool CanSelectVoxLockVariant => VoxLockEnabled && !IsCudaBackendSelected;
+    public string? VoxLockVariantLockTooltip => IsCudaBackendSelected ? AppStrings.Current.VoxLockGpuLockedTooltip : null;
 
     private static IReadOnlyList<VoxLockModelVariant> BuildSupportedVariants()
     {
@@ -337,9 +354,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public string AppDataDirectoryPath => AppSettings.GetAppDataDirectory();
 
+    public bool IsVoiceCommSectionActive => ActiveTab is
+        NavigationTab.VoiceComm or
+        NavigationTab.VoiceCommOopz or
+        NavigationTab.VoiceCommKook or
+        NavigationTab.VoiceCommDiscord;
+
     public string ActiveTabTitle => ActiveTab switch
     {
         NavigationTab.Voiceprint => AppStrings.Current.NavVoiceprintTitle,
+        NavigationTab.VoiceComm => AppStrings.Current.NavVoiceCommTitle,
+        NavigationTab.VoiceCommOopz => "Oopz",
+        NavigationTab.VoiceCommKook => "KOOK",
+        NavigationTab.VoiceCommDiscord => "Discord",
         NavigationTab.Compute => AppStrings.Current.NavComputeTitle,
         NavigationTab.OtherSettings => AppStrings.Current.NavOtherTitle,
         _ => AppStrings.Current.NavPipelineTitle
@@ -423,6 +450,24 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         _lastRecordedTab = value;
         OnPropertyChanged(nameof(ActiveTabTitle));
+        OnPropertyChanged(nameof(IsVoiceCommSectionActive));
+
+        if (value == NavigationTab.VoiceComm)
+        {
+            VoiceComm?.OnNavigatedToOverview();
+        }
+        else if (value == NavigationTab.VoiceCommOopz)
+        {
+            VoiceComm?.OnNavigatedToPlatform(VoiceCommPlatform.Oopz);
+        }
+        else if (value == NavigationTab.VoiceCommKook)
+        {
+            VoiceComm?.OnNavigatedToPlatform(VoiceCommPlatform.Kook);
+        }
+        else if (value == NavigationTab.VoiceCommDiscord)
+        {
+            VoiceComm?.OnNavigatedToPlatform(VoiceCommPlatform.Discord);
+        }
     }
 
     partial void OnIsPipelineRunningChanged(bool value)
@@ -500,6 +545,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnVoxLockEnabledChanged(bool value)
     {
+        OnPropertyChanged(nameof(CanSelectVoxLockVariant));
+
         if (_isHydrating)
         {
             return;
@@ -512,6 +559,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_isHydrating)
         {
+            return;
+        }
+
+        if (IsCudaBackendSelected && VoxLockVariants.Contains(VoxLockModelVariant.Fp16) && value != VoxLockModelVariant.Fp16)
+        {
+            bool prev = _isHydrating;
+            _isHydrating = true;
+            try
+            {
+                SelectedVoxLockVariant = VoxLockModelVariant.Fp16;
+            }
+            finally
+            {
+                _isHydrating = prev;
+            }
             return;
         }
 
@@ -546,6 +608,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _updatingBackendFlags = false;
         }
 
+        NotifyGpuVariantLockChanged();
+
         if (!_isHydrating)
         {
             _ = SwitchComputeOrVariantAsync(ComputeBackend.Cpu, SelectedVoxLockVariant);
@@ -559,20 +623,31 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        VoxLockModelVariant effectiveVariant = SelectedVoxLockVariant;
         _updatingBackendFlags = true;
+        bool prevHydrating = _isHydrating;
+        _isHydrating = true;
         try
         {
             IsCpuBackendSelected = false;
             SelectedComputeBackend = ComputeBackend.Cuda;
+            if (VoxLockVariants.Contains(VoxLockModelVariant.Fp16))
+            {
+                SelectedVoxLockVariant = VoxLockModelVariant.Fp16;
+                effectiveVariant = VoxLockModelVariant.Fp16;
+            }
         }
         finally
         {
+            _isHydrating = prevHydrating;
             _updatingBackendFlags = false;
         }
 
+        NotifyGpuVariantLockChanged();
+
         if (!_isHydrating)
         {
-            _ = SwitchComputeOrVariantAsync(ComputeBackend.Cuda, SelectedVoxLockVariant);
+            _ = SwitchComputeOrVariantAsync(ComputeBackend.Cuda, effectiveVariant);
         }
     }
 
@@ -583,20 +658,31 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        VoxLockModelVariant effectiveVariant = SelectedVoxLockVariant;
         _updatingBackendFlags = true;
+        bool prevHydrating = _isHydrating;
+        _isHydrating = true;
         try
         {
             IsCpuBackendSelected = value == ComputeBackend.Cpu;
             IsCudaBackendSelected = value == ComputeBackend.Cuda;
+            if (value == ComputeBackend.Cuda && VoxLockVariants.Contains(VoxLockModelVariant.Fp16))
+            {
+                SelectedVoxLockVariant = VoxLockModelVariant.Fp16;
+                effectiveVariant = VoxLockModelVariant.Fp16;
+            }
         }
         finally
         {
+            _isHydrating = prevHydrating;
             _updatingBackendFlags = false;
         }
 
+        NotifyGpuVariantLockChanged();
+
         if (!_isHydrating)
         {
-            _ = SwitchComputeOrVariantAsync(value, SelectedVoxLockVariant);
+            _ = SwitchComputeOrVariantAsync(value, effectiveVariant);
         }
     }
 
@@ -682,6 +768,42 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void NavigateToTab(NavigationTab tab)
     {
         ActiveTab = tab;
+    }
+
+    [RelayCommand]
+    private void ToggleVoiceCommNav()
+    {
+        IsVoiceCommNavExpanded = !IsVoiceCommNavExpanded;
+        if (ActiveTab != NavigationTab.VoiceComm)
+        {
+            ActiveTab = NavigationTab.VoiceComm;
+        }
+        else
+        {
+            VoiceComm?.OnNavigatedToOverview();
+        }
+    }
+
+    [RelayCommand]
+    private void SelectVoiceCommPlatform(VoiceCommPlatform platform)
+    {
+        NavigationTab target = platform switch
+        {
+            VoiceCommPlatform.Oopz => NavigationTab.VoiceCommOopz,
+            VoiceCommPlatform.Kook => NavigationTab.VoiceCommKook,
+            VoiceCommPlatform.Discord => NavigationTab.VoiceCommDiscord,
+            _ => NavigationTab.VoiceComm
+        };
+
+        if (ActiveTab == target)
+        {
+            // Re-clicking the currently selected platform switches to its open browser tab cleanly without duplicating.
+            VoiceComm?.OnNavigatedToPlatform(platform, autoOpenBrowserIfNeeded: true);
+        }
+        else
+        {
+            ActiveTab = target;
+        }
     }
 
     [RelayCommand]
@@ -855,6 +977,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ?? renders.FirstOrDefault(d => d.IsVirtualAudioDevice)
                 ?? renders.FirstOrDefault(d => d.IsDefault)
                 ?? renders.FirstOrDefault();
+
+            VoiceComm?.RefreshOutputDevices();
         }
         finally
         {
@@ -1112,6 +1236,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SelectedComputeBackend = settings.ComputeBackend;
             IsCpuBackendSelected = settings.ComputeBackend == ComputeBackend.Cpu;
             IsCudaBackendSelected = settings.ComputeBackend == ComputeBackend.Cuda;
+            if (IsCudaBackendSelected && VoxLockVariants.Contains(VoxLockModelVariant.Fp16))
+            {
+                SelectedVoxLockVariant = VoxLockModelVariant.Fp16;
+            }
 
             AutoAffinityEnabled = settings.AutoAffinityEnabled;
 
@@ -1268,6 +1396,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RefreshStatusFromSnapshot();
         RefreshRecordingStatusText();
         NotifyVariantLabelsRefreshed();
+        NotifyGpuVariantLockChanged();
+        VoiceComm?.RefreshLocalization();
+    }
+
+    private void NotifyGpuVariantLockChanged()
+    {
+        OnPropertyChanged(nameof(IsVoxLockVariantLockedByGpu));
+        OnPropertyChanged(nameof(CanSelectVoxLockVariant));
+        OnPropertyChanged(nameof(VoxLockVariantLockTooltip));
     }
 
     private void RefreshStatusFromSnapshot()
@@ -1710,6 +1847,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _controller.PlaybackStopped -= OnControllerPlaybackStopped;
         _controller.VoiceprintChanged -= OnControllerVoiceprintChanged;
         _controller.BackendStateChanged -= OnControllerBackendStateChanged;
+        VoiceComm.Dispose();
         _controller.Dispose();
     }
 }

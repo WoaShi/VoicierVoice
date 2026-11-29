@@ -38,6 +38,10 @@ public sealed class VoiceLockController : IDisposable
             : modelsRootDirectory;
 
         _settings = AppSettings.Load();
+        if (_settings.ComputeBackend == ComputeBackend.Cuda && HasFp16Model())
+        {
+            _settings.VoxLockVariant = VoxLockModelVariant.Fp16;
+        }
         _recorderService = new VoiceprintRecorderService(_deviceService);
         _pipelineEngine = new AudioPipelineEngine(
             _deviceService,
@@ -336,6 +340,10 @@ public sealed class VoiceLockController : IDisposable
         {
             ComputeBackend targetBackend = backend ?? _settings.ComputeBackend;
             VoxLockModelVariant targetVariant = variant ?? _settings.VoxLockVariant;
+            if (targetBackend == ComputeBackend.Cuda && HasFp16Model())
+            {
+                targetVariant = VoxLockModelVariant.Fp16;
+            }
             bool targetLowLatency = lowLatencyMode ?? _settings.VoxLockLowLatencyMode;
 
             if (_isInitialized &&
@@ -714,4 +722,7 @@ public sealed class VoiceLockController : IDisposable
         _vadStage.Dispose();
         _operationGate.Dispose();
     }
+
+    private bool HasFp16Model() =>
+        File.Exists(Path.Combine(_modelsRootDirectory, "Assets", "Models", "voxlock", "v2", "chunk_fp16.onnx"));
 }
