@@ -1269,7 +1269,7 @@ public static class SelfTestRunner
             string script1 = await http.GetStringAsync(url, cancellationToken);
             string script2 = await http.GetStringAsync(url, cancellationToken);
             if (!script1.Contains("// ==UserScript==", StringComparison.Ordinal) ||
-                !script1.Contains("@version      1.6.0", StringComparison.Ordinal) ||
+                !script1.Contains("@version      1.8.0", StringComparison.Ordinal) ||
                 !script1.Contains("hasActiveVoicePeerConnection", StringComparison.Ordinal) ||
                 !script1.Contains("createMediaStreamSource", StringComparison.Ordinal) ||
                 !script1.Contains("_originMediaStreamTrack", StringComparison.Ordinal) ||
@@ -1279,13 +1279,20 @@ public static class SelfTestRunner
                 !script1.Contains("wrapIrisCoreLib", StringComparison.Ordinal) ||
                 !script1.Contains("userInfoList", StringComparison.Ordinal) ||
                 !script1.Contains("oopzChannelMembers", StringComparison.Ordinal) ||
+                !script1.Contains("discordSsrcToUid", StringComparison.Ordinal) ||
+                !script1.Contains("resolveDiscordUidForTrack", StringComparison.Ordinal) ||
+                !script1.Contains("parseDiscordVoiceGatewayFrame", StringComparison.Ordinal) ||
+                !script1.Contains("isKookProbeTrack", StringComparison.Ordinal) ||
+                !script1.Contains("kookConsumerIdToUid", StringComparison.Ordinal) ||
+                !script1.Contains("resolveKookUidForTrack", StringComparison.Ordinal) ||
+                !script1.Contains("parseKookVoiceGatewayFrame", StringComparison.Ordinal) ||
                 !script1.Contains("requestAvatarDataUrl", StringComparison.Ordinal) ||
                 !script1.Contains("tapFetchResponse", StringComparison.Ordinal) ||
                 !script1.Contains("normalizeOopzChannelId", StringComparison.Ordinal) ||
                 !script1.Contains(BrowserDiscoveryService.UserscriptMarker, StringComparison.Ordinal) ||
                 script1.Length != script2.Length)
             {
-                throw new InvalidOperationException("Userscript HTTP installer did not return valid v1.6.0 .user.js content.");
+                throw new InvalidOperationException("Userscript HTTP installer did not return valid v1.8.0 .user.js content.");
             }
             log($"[PASS] UserscriptHttpInstallerService verified (port={installer.Port}, {script1.Length} chars, repeated GET ok)");
         }

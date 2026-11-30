@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VoicierVoice Comm Bridge
 // @namespace    https://github.com/WoaShi/VoicierVoice
-// @version      1.6.0
+// @version      1.8.0
 // @description  Intercepts isolated WebRTC remote audio tracks in Oopz, KOOK, and Discord (including Flutter/Agora/TRTC Web Audio) for per-speaker VoicierVoice real-time denoising.
 // @author       VoicierVoice
 // @match        https://web.oopz.cn/*
@@ -11,6 +11,8 @@
 // @match        https://canary.discord.com/*
 // @match        https://www.kookapp.cn/*
 // @match        https://kookapp.cn/*
+// @match        https://www.kaiheila.cn/*
+// @match        https://kaiheila.cn/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
@@ -31,7 +33,7 @@
     function detectPlatform() {
         const host = (window.location && window.location.hostname || '').toLowerCase();
         if (host.includes('oopz')) return 'oopz';
-        if (host.includes('kook')) return 'kook';
+        if (host.includes('kook') || host.includes('kaiheila')) return 'kook';
         if (host.includes('discord')) return 'discord';
         return 'unknown';
     }
@@ -257,11 +259,187 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     const peerConnections = new Set();
     const hookedPeerConnections = new WeakSet();
     const sdpTrackHints = new Map();       // trackId / msid / cname -> hint string
+    const sdpMidToStreamId = new Map();    // SDP a=mid -> a=msid streamId
+    const sdpMidToSsrc = new Map();        // SDP a=mid -> primary audio ssrc
+    const sdpTrackIdToSsrc = new Map();    // SDP msid trackId -> audio ssrc
     const rtcTrackToUid = new Map();       // mediaStreamTrack.id -> SDK userId/uid string
+    const discordSsrcToUid = new Map();    // audio ssrc string -> Discord user_id snowflake
+    const discordUidSpeaking = new Map();  // Discord user_id snowflake -> boolean
+    const discordVoiceChannelUids = new Set(); // Discord user_id snowflakes in current voice room
+    let discordSelfUid = '';
+    let discordVoiceGatewayHits = 0;
+    let activeDiscordVoiceWs = null;
     const trackedTrtcClients = new Set();
     let activeSdkSessionCount = 0;
     const activeSdkRemoteTrackIds = new Set();
     const sdkUidPrimaryTrackId = new Map(); // sdkUid -> preferred MediaStreamTrack.id
+
+    function isDiscordSnowflake(s) {
+        return typeof s === 'string' && /^\d{17,20}$/.test(s.trim());
+    }
+
+    function extractDiscordSnowflakeFromToken(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        const s = raw.trim();
+        if (isDiscordSnowflake(s)) return s;
+        let m = s.match(/^a?(\d{17,20})(?:-\d+)?$/);
+        if (m && m[1]) return m[1];
+        m = s.match(/\/avatars\/(\d{17,20})\//);
+        if (m && m[1]) return m[1];
+        return '';
+    }
+
+    function extractDiscordSsrcFromToken(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        const m = raw.trim().match(/^a?\d{17,20}-(\d+)$/);
+        return (m && m[1]) ? m[1] : '';
+    }
+
+    function resolveDiscordUidForTrack(rec) {
+        if (PLATFORM !== 'discord' || !rec) return '';
+        let uid = extractDiscordSnowflakeFromToken(rec.streamId);
+        if (!uid && rec.mid !== undefined && rec.mid !== null) {
+            const midKey = String(rec.mid);
+            const midStreamId = sdpMidToStreamId.get(midKey) || '';
+            uid = extractDiscordSnowflakeFromToken(midStreamId);
+            if (!uid) {
+                const ssrc = sdpMidToSsrc.get(midKey) || '';
+                if (ssrc) uid = discordSsrcToUid.get(ssrc) || '';
+            }
+        }
+        if (!uid && rec.receiver && typeof rec.receiver.getSynchronizationSources === 'function') {
+            try {
+                const sources = rec.receiver.getSynchronizationSources();
+                if (Array.isArray(sources)) {
+                    for (const src of sources) {
+                        if (src && src.source !== undefined && src.source !== null) {
+                            const hit = discordSsrcToUid.get(String(src.source));
+                            if (isDiscordSnowflake(hit)) {
+                                uid = hit;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+        if (isDiscordSnowflake(uid) && (!discordSelfUid || uid !== discordSelfUid)) {
+            rtcTrackToUid.set(rec.trackId, uid);
+            discordVoiceChannelUids.add(uid);
+            return uid;
+        }
+        return '';
+    }
+
+    function syncDiscordTrackUidMappings() {
+        if (PLATFORM !== 'discord') return;
+        for (const rec of capturedTracks.values()) {
+            resolveDiscordUidForTrack(rec);
+        }
+    }
+
+    const kookSsrcToUid = new Map();
+    const kookMidToUid = new Map();
+    const kookConsumerIdToUid = new Map();
+    const kookCnameToUid = new Map();
+    const kookUidSpeaking = new Map();
+    const kookVoiceChannelUids = new Set();
+    let kookSelfUid = '';
+    let kookSelfName = '';
+    let kookCurrentChannelId = '';
+    let kookCurrentChannelName = '';
+    let kookVoiceGatewayHits = 0;
+    let activeKookVoiceWs = null;
+
+    function isKookUserId(s) {
+        return typeof s === 'string' && /^\d{4,20}$/.test(s.trim());
+    }
+
+    function isKookProbeTrack(track, stream, transceiver) {
+        if (PLATFORM !== 'kook') return false;
+        const tid = (track && track.id) ? String(track.id) : '';
+        const sid = (stream && stream.id) ? String(stream.id) : '';
+        const hintMsid = tid ? (sdpTrackHints.get(tid) || '') : '';
+        const hintCname = tid ? (sdpTrackHints.get(tid + ':cname') || '') : '';
+        const mid = (transceiver && transceiver.mid !== undefined && transceiver.mid !== null) ? String(transceiver.mid) : '';
+        return mid === 'qjp' ||
+            /quickjoin-recv-probe/i.test(tid) ||
+            /quickjoin-recv-probe/i.test(sid) ||
+            /quickjoin-recv-probe/i.test(hintMsid) ||
+            /quickjoin-recv-probe/i.test(hintCname);
+    }
+
+    function resetKookVoiceRoomState() {
+        kookSsrcToUid.clear();
+        kookMidToUid.clear();
+        kookConsumerIdToUid.clear();
+        kookCnameToUid.clear();
+        kookUidSpeaking.clear();
+        kookVoiceChannelUids.clear();
+        kookCurrentChannelId = '';
+        kookCurrentChannelName = '';
+    }
+
+    function resolveKookUidForTrack(rec) {
+        if (PLATFORM !== 'kook' || !rec) return '';
+        let uid = kookConsumerIdToUid.get(rec.trackId) || kookConsumerIdToUid.get(rec.streamId) || '';
+        if (!uid && rec.mid !== undefined && rec.mid !== null && rec.mid !== '') {
+            const midKey = String(rec.mid);
+            uid = kookMidToUid.get(midKey) || '';
+            if (!uid) {
+                const midSsrc = sdpMidToSsrc.get(midKey) || '';
+                if (midSsrc) uid = kookSsrcToUid.get(midSsrc) || '';
+            }
+            if (!uid) {
+                const midStreamId = sdpMidToStreamId.get(midKey) || '';
+                if (midStreamId) uid = kookConsumerIdToUid.get(midStreamId) || '';
+            }
+        }
+        if (!uid) {
+            const ssrc = sdpTrackIdToSsrc.get(rec.trackId) || '';
+            if (ssrc) uid = kookSsrcToUid.get(ssrc) || '';
+        }
+        if (!uid) {
+            const hintMsid = sdpTrackHints.get(rec.trackId) || '';
+            if (hintMsid) uid = kookConsumerIdToUid.get(hintMsid) || '';
+        }
+        if (!uid) {
+            const hintCname = sdpTrackHints.get(rec.trackId + ':cname') || '';
+            if (hintCname) uid = kookCnameToUid.get(hintCname) || '';
+        }
+        if (!uid && rec.receiver && typeof rec.receiver.getSynchronizationSources === 'function') {
+            try {
+                const sources = rec.receiver.getSynchronizationSources();
+                if (Array.isArray(sources)) {
+                    for (const src of sources) {
+                        if (src && src.source !== undefined && src.source !== null) {
+                            const hit = kookSsrcToUid.get(String(src.source));
+                            if (isKookUserId(hit)) {
+                                uid = hit;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+        if (!uid && isKookUserId(rec.streamId)) {
+            uid = rec.streamId.trim();
+        }
+        if (isKookUserId(uid) && (!kookSelfUid || uid !== kookSelfUid)) {
+            rtcTrackToUid.set(rec.trackId, uid);
+            kookVoiceChannelUids.add(uid);
+            return uid;
+        }
+        return '';
+    }
+
+    function syncKookTrackUidMappings() {
+        if (PLATFORM !== 'kook') return;
+        for (const rec of capturedTracks.values()) {
+            resolveKookUidForTrack(rec);
+        }
+    }
 
     function wrapTrtcLib(lib) {
         if (!lib || typeof lib !== 'object' || lib.__vvWrapped) return lib;
@@ -536,6 +714,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         sdkUidPrimaryTrackId.clear();
         syncAgoraIrisMappings();
         syncTrtcMappings();
+        syncDiscordTrackUidMappings();
+        syncKookTrackUidMappings();
     }
 
     function cleanupTrack(trackId) {
@@ -543,6 +723,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (!rec) return;
         capturedTracks.delete(trackId);
         slotToTrack.delete(rec.slot);
+        trackParticipantMap.delete(trackId);
+        rtcTrackToUid.delete(trackId);
         try {
             if (rec.workletNode) {
                 rec.workletNode.port.postMessage({ cmd: 'stop' });
@@ -559,12 +741,31 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         pushDomState(true);
     }
 
-    function attachRemoteAudioTrack(track, stream, skipStatePush = false) {
+    function attachRemoteAudioTrack(track, stream, skipStatePush = false, transceiver = null) {
         if (!track || track.kind !== 'audio' || track.readyState === 'ended' || isLocalSenderTrack(track.id)) return;
+        if (isKookProbeTrack(track, stream, transceiver)) return;
+        const incomingStreamId = stream ? (stream.id || '') : '';
         const existing = capturedTracks.get(track.id);
         if (existing) {
-            if (stream && !existing.streamId) {
-                existing.streamId = stream.id || '';
+            if (incomingStreamId) {
+                const existingHasSf = !!extractDiscordSnowflakeFromToken(existing.streamId);
+                const incomingHasSf = !!extractDiscordSnowflakeFromToken(incomingStreamId);
+                if (!existing.streamId || (incomingHasSf && !existingHasSf)) {
+                    existing.streamId = incomingStreamId;
+                }
+            }
+            if (transceiver) {
+                if (transceiver.mid !== undefined && transceiver.mid !== null) {
+                    existing.mid = String(transceiver.mid);
+                }
+                if (transceiver.receiver) {
+                    existing.receiver = transceiver.receiver;
+                }
+            }
+            if (PLATFORM === 'discord') {
+                resolveDiscordUidForTrack(existing);
+            } else if (PLATFORM === 'kook') {
+                resolveKookUidForTrack(existing);
             }
             return;
         }
@@ -575,7 +776,9 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         const record = {
             slot: slot,
             trackId: track.id,
-            streamId: stream ? (stream.id || '') : '',
+            streamId: incomingStreamId,
+            mid: transceiver && transceiver.mid !== undefined && transceiver.mid !== null ? String(transceiver.mid) : '',
+            receiver: transceiver ? (transceiver.receiver || null) : null,
             track: track,
             sampleRate: 48000,
             rms: 0,
@@ -588,6 +791,11 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
         capturedTracks.set(track.id, record);
         slotToTrack.set(slot, record);
+        if (PLATFORM === 'discord') {
+            resolveDiscordUidForTrack(record);
+        } else if (PLATFORM === 'kook') {
+            resolveKookUidForTrack(record);
+        }
 
         track.addEventListener('ended', () => cleanupTrack(track.id), { once: true });
         track.addEventListener('mute', () => pushDomState(false));
@@ -667,17 +875,47 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (!desc || typeof desc.sdp !== 'string') return;
         const lines = desc.sdp.split(/\r?\n/);
         let currentMsid = '';
+        let currentMediaKind = '';
+        let currentMid = '';
         for (const line of lines) {
-            if (line.startsWith('a=msid:')) {
+            if (line.startsWith('m=')) {
+                currentMediaKind = line.slice(2).split(/\s+/)[0] || '';
+                currentMid = '';
+                currentMsid = '';
+            } else if (line.startsWith('a=mid:')) {
+                currentMid = line.slice(6).trim();
+            } else if (line.startsWith('a=msid:')) {
                 currentMsid = line.slice(7).trim();
                 const parts = currentMsid.split(/\s+/);
                 if (parts.length >= 2) {
                     sdpTrackHints.set(parts[1], parts[0]);
                 }
+                if (currentMediaKind === 'audio' && currentMid && parts[0]) {
+                    sdpMidToStreamId.set(currentMid, parts[0]);
+                    if (PLATFORM === 'discord') {
+                        const sfUid = extractDiscordSnowflakeFromToken(parts[0]);
+                        const ssrc = extractDiscordSsrcFromToken(parts[0]);
+                        if (ssrc) sdpMidToSsrc.set(currentMid, ssrc);
+                        if (sfUid && ssrc && (!discordSelfUid || sfUid !== discordSelfUid)) {
+                            discordSsrcToUid.set(ssrc, sfUid);
+                        }
+                    }
+                }
             } else if (line.startsWith('a=ssrc:') && line.includes('msid:')) {
                 const m = line.match(/msid:([^\s]+)\s+([^\s]+)/);
                 if (m) {
                     sdpTrackHints.set(m[2], m[1]);
+                }
+                const ssrcMatch = line.match(/^a=ssrc:(\d+)\s+/);
+                if (ssrcMatch && currentMediaKind === 'audio') {
+                    if (currentMid) sdpMidToSsrc.set(currentMid, ssrcMatch[1]);
+                    if (m && m[2]) sdpTrackIdToSsrc.set(m[2], ssrcMatch[1]);
+                    if (PLATFORM === 'discord' && m) {
+                        const sfUid = extractDiscordSnowflakeFromToken(m[1]);
+                        if (sfUid && (!discordSelfUid || sfUid !== discordSelfUid)) {
+                            discordSsrcToUid.set(ssrcMatch[1], sfUid);
+                        }
+                    }
                 }
             } else if (line.startsWith('a=ssrc:') && line.includes('cname:')) {
                 const m = line.match(/cname:([^\s]+)/);
@@ -685,6 +923,20 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     const parts = currentMsid.split(/\s+/);
                     if (parts[1]) {
                         sdpTrackHints.set(parts[1] + ':cname', m[1]);
+                    }
+                }
+                const ssrcMatch = line.match(/^a=ssrc:(\d+)\s+/);
+                if (ssrcMatch && currentMediaKind === 'audio') {
+                    if (currentMid) sdpMidToSsrc.set(currentMid, ssrcMatch[1]);
+                    if (currentMsid) {
+                        const parts = currentMsid.split(/\s+/);
+                        if (parts[1]) sdpTrackIdToSsrc.set(parts[1], ssrcMatch[1]);
+                    }
+                    if (PLATFORM === 'discord' && m) {
+                        const sfUid = extractDiscordSnowflakeFromToken(m[1]);
+                        if (sfUid && (!discordSelfUid || sfUid !== discordSelfUid)) {
+                            discordSsrcToUid.set(ssrcMatch[1], sfUid);
+                        }
                     }
                 }
             }
@@ -699,8 +951,14 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 for (const tr of transceivers) {
                     const track = tr && tr.receiver && tr.receiver.track;
                     if (!track || track.kind !== 'audio') continue;
+                    if (isKookProbeTrack(track, null, tr)) {
+                        if (capturedTracks.has(track.id)) {
+                            cleanupTrack(track.id);
+                        }
+                        continue;
+                    }
                     if (isTransceiverReceivingAudio(tr) && !isLocalSenderTrack(track.id)) {
-                        attachRemoteAudioTrack(track, null, true);
+                        attachRemoteAudioTrack(track, null, true, tr);
                     } else if (capturedTracks.has(track.id)) {
                         cleanupTrack(track.id);
                     }
@@ -710,8 +968,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             if (typeof pc.getReceivers === 'function') {
                 const receivers = pc.getReceivers();
                 for (const r of receivers) {
-                    if (r && r.track && r.track.kind === 'audio' && r.track.readyState !== 'ended' && !isLocalSenderTrack(r.track.id)) {
-                        attachRemoteAudioTrack(r.track, null, true);
+                    if (r && r.track && r.track.kind === 'audio' && r.track.readyState !== 'ended' && !isLocalSenderTrack(r.track.id) && !isKookProbeTrack(r.track, null, null)) {
+                        attachRemoteAudioTrack(r.track, null, true, { receiver: r });
                     }
                 }
             }
@@ -743,7 +1001,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 }
                 if (isLocalSenderTrack(ev.track.id)) return;
                 const stream = (ev.streams && ev.streams[0]) || null;
-                attachRemoteAudioTrack(ev.track, stream);
+                if (isKookProbeTrack(ev.track, stream, ev.transceiver || null)) return;
+                attachRemoteAudioTrack(ev.track, stream, false, ev.transceiver || null);
             });
 
             const onConnChange = () => {
@@ -874,6 +1133,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             try {
                 for (const r of pc.getReceivers()) {
                     if (r.track && tracks.includes(r.track)) {
+                        if (isKookProbeTrack(r.track, stream, null)) continue;
                         attachRemoteAudioTrack(r.track, stream);
                         return true;
                     }
@@ -893,8 +1153,18 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
         if (shouldMute) {
             if (!st) {
-                st = { origMuted: el.muted, weMuted: false };
+                st = { origMuted: el.muted, weMuted: false, boundVolumeGuard: false };
                 managedMediaState.set(el, st);
+            }
+            if (!st.boundVolumeGuard) {
+                st.boundVolumeGuard = true;
+                try {
+                    el.addEventListener('volumechange', () => {
+                        if (isBridgeAudioActive() && isRemoteAudioStream(el.srcObject) && !el.muted) {
+                            el.muted = true;
+                        }
+                    });
+                } catch (_) {}
             }
             if (!st.weMuted) {
                 st.origMuted = el.muted;
@@ -1126,22 +1396,26 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
 
         const hasContainerKeys = ('roomId' in obj || 'areaName' in obj || 'roomName' in obj || 'channelName' in obj || 'guild_id' in obj);
-        const hasSpecificUserKeys = ('uid' in obj || 'cid' in obj || 'userAccount' in obj || 'userCommonId' in obj || 'commonId' in obj || 'person' in obj || 'personRole' in obj || 'personType' in obj || 'rtcUid' in obj || 'nickname' in obj || 'username' in obj);
+        const hasSpecificUserKeys = ('uid' in obj || 'user_id' in obj || 'global_name' in obj || 'cid' in obj || 'userAccount' in obj || 'userCommonId' in obj || 'commonId' in obj || 'person' in obj || 'personRole' in obj || 'personType' in obj || 'rtcUid' in obj || 'nickname' in obj || 'username' in obj || 'peerId' in obj || 'displayName' in obj);
         if (hasContainerKeys && !hasSpecificUserKeys) return;
 
         const rawIdFields = [
-            obj.userCommonId, obj.commonId, obj.rtcUid, obj.uid,
-            obj.userId, obj.person, obj.personId, obj.memberId, obj.pid, obj.id,
+            obj.userCommonId, obj.commonId, obj.rtcUid, obj.uid, obj.user_id,
+            obj.userId, obj.peerId, obj.person, obj.personId, obj.memberId, obj.pid, obj.id,
             obj.cid, obj.userAccount, obj.uniqueId
         ];
-        if (typeof parentKey === 'string' && (isNumericId(parentKey) || isHexUid(parentKey))) {
+        if (typeof parentKey === 'string' && (isNumericId(parentKey) || isHexUid(parentKey) || isDiscordSnowflake(parentKey))) {
             rawIdFields.push(parentKey);
         }
 
         const ids = [];
+        let snowflakeId = '';
         for (const rawId of rawIdFields) {
             if (rawId === undefined || rawId === null) continue;
             const idStr = String(rawId).trim();
+            if (!snowflakeId && isDiscordSnowflake(idStr)) {
+                snowflakeId = idStr;
+            }
             if (idStr.length >= 2 && idStr.length <= 64 && idStr !== '0' && idStr !== 'null' && idStr !== 'undefined') {
                 for (const variant of expandIdVariants(idStr)) {
                     if (!ids.includes(variant)) {
@@ -1153,11 +1427,16 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (ids.length === 0) return;
 
         const nameStr = normalizeNameCandidate(
-            obj.nickname ?? obj.nickName ?? obj.nick ?? obj.displayName ?? obj.username ?? obj.userName ?? obj.personName ?? obj.remarkName ?? obj.name
+            obj.nickname ?? obj.nickName ?? obj.nick ?? obj.global_name ?? obj.displayName ?? obj.username ?? obj.userName ?? obj.personName ?? obj.remarkName ?? obj.name
         );
-        const avatarStr = normalizeAvatarCandidate(
+        let avatarStr = normalizeAvatarCandidate(
             obj.avatar ?? obj.avatarUrl ?? obj.headUrl ?? obj.headImg ?? obj.headImage ?? obj.portrait ?? obj.faceUrl ?? obj.avatarURL
         );
+        if (!avatarStr && PLATFORM === 'discord' && snowflakeId && typeof obj.avatar === 'string' && /^[a-f0-9_]{16,64}$/i.test(obj.avatar.trim())) {
+            const hash = obj.avatar.trim();
+            const ext = hash.startsWith('a_') ? 'gif' : 'png';
+            avatarStr = 'https://cdn.discordapp.com/avatars/' + snowflakeId + '/' + hash + '.' + ext + '?size=128';
+        }
 
         linkUserAliases(ids);
         if (!nameStr && !avatarStr) return;
@@ -1284,6 +1563,51 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (!parsed || typeof parsed !== 'object') return;
         const u = (url || '').toLowerCase();
         try {
+            if (PLATFORM === 'kook') {
+                if (u.includes('user/user-state')) {
+                    const userObj = parsed.user || (parsed.data && parsed.data.user);
+                    if (userObj && typeof userObj === 'object') {
+                        const suid = String(userObj.id || '').trim();
+                        const sname = normalizeNameCandidate(userObj.nickname ?? userObj.username ?? userObj.displayName);
+                        const savatar = normalizeAvatarCandidate(userObj.avatar);
+                        if (isKookUserId(suid)) {
+                            kookSelfUid = suid;
+                            if (sname) kookSelfName = sname;
+                            upsertNetworkUserEntry(suid, sname, savatar, false);
+                        }
+                    }
+                }
+                if (u.includes('channels/token/')) {
+                    const chMatch = String(url || '').match(/channels\/token\/(\d{4,24})/i);
+                    if (chMatch && chMatch[1]) {
+                        kookCurrentChannelId = chMatch[1];
+                    }
+                    const gwUrl = parsed.gateway_url || (parsed.data && parsed.data.gateway_url) || '';
+                    if (typeof gwUrl === 'string' && gwUrl) {
+                        try {
+                            const parsedGw = new URL(gwUrl);
+                            const rid = parsedGw.searchParams.get('roomId') || '';
+                            const pid = parsedGw.searchParams.get('peerId') || '';
+                            if (rid) kookCurrentChannelId = rid;
+                            if (isKookUserId(pid)) kookSelfUid = pid;
+                        } catch (_) {}
+                    }
+                }
+                if (u.includes('team/channel-options')) {
+                    const d = (parsed.data && typeof parsed.data === 'object') ? parsed.data : parsed;
+                    if (d.current_channel_id) {
+                        kookCurrentChannelId = String(d.current_channel_id).trim();
+                    }
+                    if (Array.isArray(d.items) && kookCurrentChannelId) {
+                        for (const item of d.items) {
+                            if (item && String(item.channel_id || '') === kookCurrentChannelId && item.name) {
+                                kookCurrentChannelName = String(item.name).trim();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if (u.includes('persondetail') && parsed.data && isHexUid(parsed.data.uid)) {
                 oopzSelfUid = parsed.data.uid;
             }
@@ -1560,6 +1884,194 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         };
     }
 
+    function parseDiscordVoiceGatewayFrame(parsed) {
+        if (!parsed || typeof parsed !== 'object') return;
+        const op = parsed.op;
+        const d = parsed.d;
+        if (!d || typeof d !== 'object') return;
+
+        discordVoiceGatewayHits++;
+        if (op === 5 && isDiscordSnowflake(String(d.user_id || ''))) {
+            const uid = String(d.user_id);
+            const speaking = !!d.speaking;
+            discordUidSpeaking.set(uid, speaking);
+            if (!discordSelfUid || uid !== discordSelfUid) {
+                discordVoiceChannelUids.add(uid);
+                if (d.ssrc !== undefined && d.ssrc !== null && Number(d.ssrc) > 0) {
+                    discordSsrcToUid.set(String(d.ssrc), uid);
+                }
+                syncDiscordTrackUidMappings();
+            }
+            scheduleQuickStatePush();
+        } else if (op === 11 && Array.isArray(d.user_ids)) {
+            for (const rawUid of d.user_ids) {
+                const uid = String(rawUid || '');
+                if (isDiscordSnowflake(uid) && (!discordSelfUid || uid !== discordSelfUid)) {
+                    discordVoiceChannelUids.add(uid);
+                }
+            }
+            scheduleQuickStatePush();
+        } else if (op === 12 && isDiscordSnowflake(String(d.user_id || ''))) {
+            const uid = String(d.user_id);
+            if (!discordSelfUid || uid !== discordSelfUid) {
+                discordVoiceChannelUids.add(uid);
+                if (d.audio_ssrc !== undefined && d.audio_ssrc !== null && Number(d.audio_ssrc) > 0) {
+                    discordSsrcToUid.set(String(d.audio_ssrc), uid);
+                    syncDiscordTrackUidMappings();
+                }
+                scheduleQuickStatePush();
+            }
+        } else if (op === 13 && isDiscordSnowflake(String(d.user_id || ''))) {
+            const uid = String(d.user_id);
+            discordVoiceChannelUids.delete(uid);
+            discordUidSpeaking.delete(uid);
+            for (const [ssrc, mappedUid] of Array.from(discordSsrcToUid.entries())) {
+                if (mappedUid === uid) discordSsrcToUid.delete(ssrc);
+            }
+            scheduleQuickStatePush();
+        } else if ((op === 18 || op === 20) && isDiscordSnowflake(String(d.user_id || ''))) {
+            const uid = String(d.user_id);
+            if (!discordSelfUid || uid !== discordSelfUid) {
+                discordVoiceChannelUids.add(uid);
+            }
+        }
+    }
+
+    function ingestKookPeerObject(peerObj, isSelfHint = false) {
+        if (!peerObj || typeof peerObj !== 'object') return;
+        const uid = String(peerObj.peerId ?? peerObj.id ?? peerObj.userId ?? peerObj.user_id ?? '').trim();
+        if (!isKookUserId(uid)) return;
+        const name = normalizeNameCandidate(peerObj.displayName ?? peerObj.nickname ?? peerObj.username ?? peerObj.name);
+        const avatar = normalizeAvatarCandidate(peerObj.avatar);
+        if (name || avatar) {
+            upsertNetworkUserEntry(uid, name, avatar, false);
+        }
+        if (isSelfHint || (kookSelfUid && uid === kookSelfUid)) {
+            if (!kookSelfUid) kookSelfUid = uid;
+            if (name) kookSelfName = name;
+        } else {
+            kookVoiceChannelUids.add(uid);
+        }
+        if (peerObj.roomId) {
+            kookCurrentChannelId = String(peerObj.roomId).trim();
+        }
+    }
+
+    function deleteKookMappingsForPeer(uid) {
+        kookVoiceChannelUids.delete(uid);
+        kookUidSpeaking.delete(uid);
+        for (const [ssrc, mappedUid] of Array.from(kookSsrcToUid.entries())) {
+            if (mappedUid === uid) kookSsrcToUid.delete(ssrc);
+        }
+        for (const [mid, mappedUid] of Array.from(kookMidToUid.entries())) {
+            if (mappedUid === uid) kookMidToUid.delete(mid);
+        }
+        for (const [cid, mappedUid] of Array.from(kookConsumerIdToUid.entries())) {
+            if (mappedUid === uid) kookConsumerIdToUid.delete(cid);
+        }
+        for (const [cname, mappedUid] of Array.from(kookCnameToUid.entries())) {
+            if (mappedUid === uid) kookCnameToUid.delete(cname);
+        }
+    }
+
+    function parseKookVoiceGatewayFrame(parsed) {
+        if (!parsed || typeof parsed !== 'object') return;
+        kookVoiceGatewayHits++;
+
+        if (parsed.response === true && parsed.ok === true && parsed.data && typeof parsed.data === 'object') {
+            const d = parsed.data;
+            if (d.peerId !== undefined && d.peerId !== null) {
+                const pid = String(d.peerId).trim();
+                if (isKookUserId(pid)) {
+                    kookSelfUid = pid;
+                }
+            }
+            if (d.room && typeof d.room === 'object' && d.room.roomId) {
+                kookCurrentChannelId = String(d.room.roomId).trim();
+            }
+            if (d.peer && typeof d.peer === 'object') {
+                ingestKookPeerObject(d.peer, true);
+            }
+            if (Array.isArray(d.peers)) {
+                for (const p of d.peers) {
+                    ingestKookPeerObject(p, false);
+                }
+            }
+            syncKookTrackUidMappings();
+            scheduleQuickStatePush();
+            return;
+        }
+
+        const method = parsed.method || '';
+        const d = parsed.data;
+        if (!method || !d || typeof d !== 'object') return;
+
+        if (method === 'newConsumer') {
+            const appData = (d.appData && typeof d.appData === 'object') ? d.appData : {};
+            const consumerId = String(d.id || '').trim();
+            const producerId = String(d.producerId || '').trim();
+            if (appData.recvDtlsProbe || /quickjoin-recv-probe/i.test(consumerId) || /quickjoin-recv-probe/i.test(producerId) || d.kind !== 'audio') {
+                return;
+            }
+            const peerId = String(d.peerId || '').trim();
+            const peerInfo = d.peerInfo || appData.peerInfo;
+            if (peerInfo && typeof peerInfo === 'object') {
+                ingestKookPeerObject(Object.assign({}, peerInfo, { peerId: peerInfo.peerId || peerId }), false);
+            }
+            if (isKookUserId(peerId) && (!kookSelfUid || peerId !== kookSelfUid)) {
+                kookVoiceChannelUids.add(peerId);
+                if (consumerId) kookConsumerIdToUid.set(consumerId, peerId);
+                if (producerId) kookConsumerIdToUid.set(producerId, peerId);
+                const rtp = (d.rtpParameters && typeof d.rtpParameters === 'object') ? d.rtpParameters : {};
+                if (rtp.mid !== undefined && rtp.mid !== null && String(rtp.mid) !== 'qjp') {
+                    kookMidToUid.set(String(rtp.mid), peerId);
+                }
+                if (Array.isArray(rtp.encodings)) {
+                    for (const enc of rtp.encodings) {
+                        if (enc && enc.ssrc !== undefined && enc.ssrc !== null && Number(enc.ssrc) > 0) {
+                            kookSsrcToUid.set(String(enc.ssrc), peerId);
+                        }
+                    }
+                }
+                if (rtp.rtcp && rtp.rtcp.cname && !/quickjoin-recv-probe/i.test(String(rtp.rtcp.cname))) {
+                    kookCnameToUid.set(String(rtp.rtcp.cname), peerId);
+                }
+                syncKookTrackUidMappings();
+                scheduleQuickStatePush();
+            }
+        } else if (method === 'newPeer') {
+            ingestKookPeerObject(d, false);
+            scheduleQuickStatePush();
+        } else if (method === 'peerClosed') {
+            const pid = String(d.peerId || '').trim();
+            if (isKookUserId(pid)) {
+                deleteKookMappingsForPeer(pid);
+                scheduleQuickStatePush();
+            }
+        } else if (method === 'consumerClosed') {
+            const cid = String(d.consumerId || '').trim();
+            if (cid) {
+                kookConsumerIdToUid.delete(cid);
+                scheduleQuickStatePush();
+            }
+        } else if (method === 'consumerPaused') {
+            const pid = String(d.peerId || '').trim();
+            if (isKookUserId(pid)) {
+                kookUidSpeaking.set(pid, false);
+                scheduleQuickStatePush();
+            }
+        } else if (method === 'active-speaker') {
+            const pid = String(d.peerId || '').trim();
+            if (isKookUserId(pid)) {
+                kookUidSpeaking.set(pid, true);
+                scheduleQuickStatePush();
+            }
+        } else if (method === 'disconnect') {
+            resetKookVoiceRoomState();
+            scheduleQuickStatePush();
+        }
+    }
+
     if (typeof NativeWebSocket === 'function') {
         try {
             const WrappedPageWebSocket = function (url, protocols) {
@@ -1569,10 +2081,68 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 try {
                     const urlStr = String(url || '');
                     if (!/^wss?:\/\/(127\.0\.0\.1|localhost):41957\b/i.test(urlStr)) {
+                        const isDiscordVoiceWs = PLATFORM === 'discord' && /discord\.media/i.test(urlStr);
+                        const isKookVoiceWs = PLATFORM === 'kook' && /(kaiheila\.cn|kookapp\.cn)/i.test(urlStr) && /\/gateway\/v\d+/i.test(urlStr);
+                        if (isDiscordVoiceWs) {
+                            activeDiscordVoiceWs = sock;
+                            discordSsrcToUid.clear();
+                            discordUidSpeaking.clear();
+                            discordVoiceChannelUids.clear();
+                            const origSockSend = sock.send;
+                            if (typeof origSockSend === 'function') {
+                                sock.send = function (payload) {
+                                    try {
+                                        if (typeof payload === 'string' && payload.length < 16384 && payload[0] === '{') {
+                                            const parsedOut = JSON.parse(payload);
+                                            if (parsedOut && parsedOut.op === 0 && parsedOut.d && isDiscordSnowflake(String(parsedOut.d.user_id || ''))) {
+                                                discordSelfUid = String(parsedOut.d.user_id);
+                                            }
+                                        }
+                                    } catch (_) {}
+                                    return origSockSend.apply(this, arguments);
+                                };
+                            }
+                            sock.addEventListener('close', () => {
+                                if (activeDiscordVoiceWs === sock) {
+                                    activeDiscordVoiceWs = null;
+                                    discordUidSpeaking.clear();
+                                    discordVoiceChannelUids.clear();
+                                    scheduleQuickStatePush();
+                                }
+                            });
+                        }
+                        if (isKookVoiceWs) {
+                            activeKookVoiceWs = sock;
+                            resetKookVoiceRoomState();
+                            try {
+                                const parsedWsUrl = new URL(urlStr);
+                                const rid = parsedWsUrl.searchParams.get('roomId') || '';
+                                const pid = parsedWsUrl.searchParams.get('peerId') || '';
+                                if (rid) kookCurrentChannelId = rid;
+                                if (isKookUserId(pid)) kookSelfUid = pid;
+                            } catch (_) {}
+                            sock.addEventListener('close', () => {
+                                if (activeKookVoiceWs === sock) {
+                                    activeKookVoiceWs = null;
+                                    resetKookVoiceRoomState();
+                                    scheduleQuickStatePush();
+                                }
+                            });
+                        }
+
                         sock.addEventListener('message', (ev) => {
                             try {
                                 const d = ev && ev.data;
                                 if (typeof d === 'string') {
+                                    if (isDiscordVoiceWs && d.length < 65536 && d[0] === '{') {
+                                        try {
+                                            parseDiscordVoiceGatewayFrame(JSON.parse(d));
+                                        } catch (_) {}
+                                    } else if (isKookVoiceWs && d.length < 131072 && d[0] === '{') {
+                                        try {
+                                            parseKookVoiceGatewayFrame(JSON.parse(d));
+                                        } catch (_) {}
+                                    }
                                     ingestJsonTextSafe(d);
                                 } else if (d instanceof ArrayBuffer) {
                                     ingestArrayBufferJsonSafe(d);
@@ -1754,44 +2324,137 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     // =========================================================================
     // 6. Platform DOM Scraping (Oopz / KOOK / Discord) + Track Correlation
     // =========================================================================
+    function resolveAbsoluteAssetUrl(raw) {
+        if (!raw || typeof raw !== 'string') return '';
+        const s = raw.trim();
+        if (!s) return '';
+        if (s.startsWith('data:image/') || /^https?:\/\//i.test(s)) return s;
+        if (s.startsWith('//')) return 'https:' + s;
+        try {
+            return new URL(s, window.location.origin).href;
+        } catch (_) {
+            return s;
+        }
+    }
+
     function extractAvatarUrl(el) {
         if (!el) return '';
         const img = el.querySelector('img[src]');
-        if (img && img.src) return img.src;
+        if (img && img.src) return resolveAbsoluteAssetUrl(img.src);
+        const selfStyle = el.style && el.style.backgroundImage ? el.style.backgroundImage : '';
+        if (selfStyle) {
+            const sm = selfStyle.match(/url\(["']?([^"')]+)["']?\)/i);
+            if (sm && sm[1]) return resolveAbsoluteAssetUrl(sm[1]);
+        }
         const bgEl = el.querySelector('[style*="background-image"]');
         if (bgEl) {
             const m = (bgEl.style.backgroundImage || '').match(/url\(["']?([^"')]+)["']?\)/i);
-            if (m && m[1]) return m[1];
+            if (m && m[1]) return resolveAbsoluteAssetUrl(m[1]);
         }
         return '';
     }
 
     function scrapeDiscordVoiceState(activePc) {
         let selfName = '';
-        const selfNameEl = document.querySelector('[class*="panels"] [class*="title"], [class*="panels"] [class*="nameTag"] [class*="text-"]');
+        const selfNameEl = document.querySelector(
+            '[class*="panels"] [class*="panelTitleContainer"] [class*="title"], ' +
+            '[class*="panels"] [class*="title"], ' +
+            '[class*="panels"] [class*="nameTag"] [data-text-variant]'
+        );
         if (selfNameEl) selfName = (selfNameEl.textContent || '').trim();
 
-        const rtcBar = document.querySelector('[class*="rtcConnectionStatus"], [aria-label*="Voice Connected"], [aria-label*="语音已连接"]');
-        const channelEl = document.querySelector('[class*="rtcConnectionStatus"] a, [class*="channel"] [class*="subtext"]');
+        const rtcBar = document.querySelector('[class*="rtcConnectionStatusConnected"], [class*="rtcConnectionStatus"]');
+        const channelEl = document.querySelector(
+            '[class*="rtcConnectionStatus"] a[href*="/channels/"], ' +
+            '[class*="connection_"] a[href*="/channels/"], ' +
+            '[class*="subtext"][class*="channel"]'
+        );
         const channelName = channelEl ? (channelEl.textContent || '').trim() : '';
+        const inVoiceChannel = !!rtcBar || activePc || capturedTracks.size > 0;
+        if (!inVoiceChannel) {
+            return { inVoiceChannel: false, channelName, selfName, participants: [] };
+        }
+
+        let voiceListRoot = document;
+        const channelHref = channelEl && channelEl.getAttribute ? (channelEl.getAttribute('href') || '') : '';
+        const chMatch = channelHref.match(/\/channels\/[^/]+\/(\d{15,22})/);
+        if (chMatch && chMatch[1]) {
+            const navItem = document.querySelector('[data-list-item-id="channels___' + chMatch[1] + '"]');
+            if (navItem) {
+                const container = (typeof navItem.closest === 'function' ? navItem.closest('li') : null) || navItem.parentElement;
+                if (container && container.querySelector('[class*="voiceUser"]')) {
+                    voiceListRoot = container;
+                }
+            }
+        }
+
+        const tileByUid = new Map();
+        const tileByName = new Map();
+        const tiles = document.querySelectorAll('[data-selenium-video-tile]');
+        for (const tile of tiles) {
+            const uid = (tile.getAttribute('data-selenium-video-tile') || '').trim();
+            if (!isDiscordSnowflake(uid)) continue;
+            const titleEl = tile.querySelector('[class*="overlayTitleText"], [class*="overlayTitle"], [class*="avatarWrapper"][aria-label]');
+            const tName = (
+                (titleEl && titleEl.getAttribute && titleEl.getAttribute('aria-label')) ||
+                (titleEl && titleEl.textContent) ||
+                ''
+            ).trim();
+            const tAvatar = extractAvatarUrl(tile);
+            const borderEl = tile.querySelector('[class*="border_"]');
+            const tSpeaking = !!(
+                tile.querySelector('[class*="speaking"], [class*="avatarSpeaking"]') ||
+                (borderEl && borderEl.className && /speaking/i.test(String(borderEl.className))) ||
+                discordUidSpeaking.get(uid) === true
+            );
+            const info = { uid, name: tName, avatarUrl: tAvatar, isSpeaking: tSpeaking };
+            tileByUid.set(uid, info);
+            if (tName) {
+                tileByName.set(tName.toLowerCase(), info);
+                upsertNetworkUserEntry(uid, tName, tAvatar, false);
+            }
+        }
 
         const participants = [];
-        const rows = document.querySelectorAll('[class*="voiceUser"], [class*="voiceUserSummary"] ~ *');
+        const rows = voiceListRoot.querySelectorAll('[class*="voiceUser"]');
         const seen = new Set();
 
         for (const row of rows) {
-            const nameEl = row.querySelector('[class*="username"], [data-dnd-name], [class*="name"]');
-            const rawName = (row.getAttribute('data-dnd-name') || (nameEl && nameEl.textContent) || '').trim();
+            const nameEl = row.querySelector('[class*="usernameFont"], [class*="username_"]');
+            const avatarEl = row.querySelector('[class*="userAvatar"], [class*="avatar_"]');
+            if (!nameEl || !avatarEl) continue;
+
+            const rawName = (nameEl.textContent || '').trim();
             if (!rawName || seen.has(rawName)) continue;
             seen.add(rawName);
 
-            const avatarUrl = extractAvatarUrl(row);
+            const avatarUrl = extractAvatarUrl(avatarEl) || extractAvatarUrl(row);
             const isSelf = !!selfName && rawName.toLowerCase() === selfName.toLowerCase();
-            const isSpeaking = !!(row.querySelector('[class*="avatarSpeaking"], [class*="speaking"]') ||
-                (row.className && String(row.className).includes('speaking')));
+
+            let uid = extractDiscordSnowflakeFromToken(avatarUrl);
+            if (!uid) {
+                const tileHit = tileByName.get(rawName.toLowerCase());
+                if (tileHit && tileHit.uid) uid = tileHit.uid;
+            }
+            if (!uid && isSelf && isDiscordSnowflake(discordSelfUid)) {
+                uid = discordSelfUid;
+            }
+
+            if (uid && !isSelf) {
+                discordVoiceChannelUids.add(uid);
+                upsertNetworkUserEntry(uid, rawName, avatarUrl, false);
+            }
+
+            const isSpeaking = !!(
+                row.querySelector('[class*="avatarSpeaking"], [class*="speaking"]') ||
+                (avatarEl.className && /speaking/i.test(String(avatarEl.className))) ||
+                (row.className && /speaking/i.test(String(row.className))) ||
+                (uid && discordUidSpeaking.get(uid) === true)
+            );
 
             participants.push({
-                id: 'discord:' + rawName,
+                id: uid ? ('discord:' + uid) : ('discord:' + rawName),
+                uid: uid,
                 name: rawName,
                 avatarUrl: avatarUrl,
                 isSelf: isSelf,
@@ -1799,36 +2462,160 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             });
         }
 
-        const inVoiceChannel = !!rtcBar || activePc || capturedTracks.size > 0;
-        return { inVoiceChannel, channelName, selfName, participants };
+        for (const [uid, info] of tileByUid.entries()) {
+            const isSelf = (discordSelfUid && uid === discordSelfUid) ||
+                (!!selfName && !!info.name && info.name.toLowerCase() === selfName.toLowerCase());
+            if (isSelf || !info.name) continue;
+            if (!participants.some((p) => p.uid === uid || p.name === info.name)) {
+                participants.push({
+                    id: 'discord:' + uid,
+                    uid: uid,
+                    name: info.name,
+                    avatarUrl: info.avatarUrl,
+                    isSelf: false,
+                    isSpeaking: info.isSpeaking
+                });
+            }
+        }
+
+        const remoteList = participants.filter((p) => !p.isSelf);
+        if (remoteList.length === 1 && !remoteList[0].uid && discordVoiceChannelUids.size === 1) {
+            const onlyUid = Array.from(discordVoiceChannelUids)[0];
+            if (isDiscordSnowflake(onlyUid)) {
+                remoteList[0].uid = onlyUid;
+                remoteList[0].id = 'discord:' + onlyUid;
+                remoteList[0].isSpeaking = remoteList[0].isSpeaking || (discordUidSpeaking.get(onlyUid) === true);
+                upsertNetworkUserEntry(onlyUid, remoteList[0].name, remoteList[0].avatarUrl, false);
+            }
+        }
+
+        return { inVoiceChannel: true, channelName, selfName, participants };
+    }
+
+    function collectContiguousKookMemberRows(anchorRow) {
+        if (!anchorRow) return [];
+        let first = anchorRow;
+        while (first.previousElementSibling && first.previousElementSibling.classList && first.previousElementSibling.classList.contains('ka11y-voice-member')) {
+            first = first.previousElementSibling;
+        }
+        const rows = [];
+        let cur = first;
+        while (cur && cur.classList && cur.classList.contains('ka11y-voice-member')) {
+            rows.push(cur);
+            cur = cur.nextElementSibling;
+        }
+        return rows;
     }
 
     function scrapeKookVoiceState(activePc) {
-        let selfName = '';
-        const selfEl = document.querySelector('.user-info .username, [class*="user-panel"] [class*="name"], [class*="me-info"] [class*="name"]');
-        if (selfEl) selfName = (selfEl.textContent || '').trim();
+        let selfName = kookSelfName || '';
+        if (!selfName && kookSelfUid) {
+            const selfEntry = lookupUserByIdOrAliases(kookSelfUid);
+            if (selfEntry && selfEntry.name) selfName = selfEntry.name;
+        }
 
-        const voiceStatus = document.querySelector('[class*="voice-state"], [class*="rtc-status"], [class*="voice-bar"], [class*="audio-bar"]');
-        const channelEl = document.querySelector('[class*="voice-state"] [class*="channel"], [class*="audio-channel-name"]');
-        const channelName = channelEl ? (channelEl.textContent || '').trim() : '';
+        const voiceBar = document.querySelector(
+            '.audio-box .connect-info-wrapper, ' +
+            '.audio-box .audio-box-top, ' +
+            '.audio-box a.connect-status, ' +
+            '.audio-box .singal-component'
+        );
+        const inVoiceChannel = !!voiceBar || activePc || capturedTracks.size > 0;
+        if (!inVoiceChannel) {
+            return { inVoiceChannel: false, channelName: '', selfName, participants: [] };
+        }
+
+        const selfChannelRow = document.querySelector('.ka11y-voice-member[data-user-channelid]:not([data-user-channelid=""])');
+        if (selfChannelRow) {
+            const domChId = (selfChannelRow.getAttribute('data-user-channelid') || '').trim();
+            if (domChId && !kookCurrentChannelId) {
+                kookCurrentChannelId = domChId;
+            }
+            const domSelfUid = (selfChannelRow.getAttribute('data-user-id') || '').trim();
+            if (isKookUserId(domSelfUid) && !kookSelfUid) {
+                kookSelfUid = domSelfUid;
+            }
+            const domSelfNameEl = selfChannelRow.querySelector('.user-name, [class*="user-name"]');
+            const domSelfName = (domSelfNameEl && domSelfNameEl.textContent || '').trim();
+            if (domSelfName && !selfName) {
+                selfName = domSelfName;
+                if (!kookSelfName) kookSelfName = domSelfName;
+            }
+        }
+
+        const channelEl = document.querySelector('.audio-box a.connect-status');
+        let channelName = channelEl ? (channelEl.textContent || '').trim() : '';
+        if (!channelName && kookCurrentChannelName) {
+            channelName = kookCurrentChannelName;
+        }
+        if (!channelName && kookCurrentChannelId) {
+            const chItem = document.querySelector('.audio-channel-item[data-channelid="' + kookCurrentChannelId + '"] .text');
+            if (chItem) channelName = (chItem.textContent || '').trim();
+        }
+
+        const selfAvatarEl = document.querySelector('.app-self-info img.kook-avatar-picture-static, .app-self-info img[src]');
+        const selfAvatarBase = selfAvatarEl && selfAvatarEl.src ? selfAvatarEl.src.split('?')[0] : '';
+
+        let rows = [];
+        if (kookCurrentChannelId) {
+            const chHeader = document.querySelector('.audio-channel-item[data-channelid="' + kookCurrentChannelId + '"]');
+            if (chHeader) {
+                let sib = chHeader.nextElementSibling;
+                while (sib && sib.classList && sib.classList.contains('ka11y-voice-member')) {
+                    rows.push(sib);
+                    sib = sib.nextElementSibling;
+                }
+            }
+        }
+        if (rows.length === 0 && selfChannelRow) {
+            rows = collectContiguousKookMemberRows(selfChannelRow);
+        }
+        if (rows.length === 0 && kookSelfUid) {
+            const selfByUidRow = document.querySelector('.ka11y-voice-member[data-user-id="' + kookSelfUid + '"]');
+            if (selfByUidRow) {
+                rows = collectContiguousKookMemberRows(selfByUidRow);
+            }
+        }
 
         const participants = [];
-        const rows = document.querySelectorAll('[class*="voice-user"], [class*="audio-user"], [class*="channel-voice-user"], [class*="voice-member"]');
-        const seen = new Set();
+        const seenKeys = new Set();
 
         for (const row of rows) {
-            const nameEl = row.querySelector('[class*="name"], [class*="nick"], span');
+            const uid = (row.getAttribute('data-user-id') || '').trim();
+            const nameEl = row.querySelector('.user-name, [class*="user-name"]');
             const rawName = ((nameEl && nameEl.textContent) || '').trim();
-            if (!rawName || seen.has(rawName)) continue;
-            seen.add(rawName);
+            if (!rawName && !uid) continue;
+
+            const dedupeKey = uid || rawName;
+            if (seenKeys.has(dedupeKey)) continue;
+            seenKeys.add(dedupeKey);
 
             const avatarUrl = extractAvatarUrl(row);
-            const isSelf = !!selfName && rawName.toLowerCase() === selfName.toLowerCase();
-            const isSpeaking = !!(row.querySelector('[class*="speaking"], [class*="active"]') ||
-                (row.className && String(row.className).includes('speaking')));
+            const avatarBase = avatarUrl ? avatarUrl.split('?')[0] : '';
+            const isSelf = !!(
+                (uid && kookSelfUid && uid === kookSelfUid) ||
+                (selfName && rawName && rawName.toLowerCase() === selfName.toLowerCase()) ||
+                (selfAvatarBase && avatarBase && selfAvatarBase === avatarBase)
+            );
+
+            if (isSelf && !selfName && rawName) {
+                selfName = rawName;
+                if (!kookSelfName) kookSelfName = rawName;
+            }
+            if (!isSelf && isKookUserId(uid)) {
+                kookVoiceChannelUids.add(uid);
+                upsertNetworkUserEntry(uid, rawName, avatarUrl, false);
+            }
+
+            const isSpeaking = !!(
+                row.querySelector('.user-item-content.talk, .user-name.talk, [class*="in-speak"], [class*="speaking"]') ||
+                (row.classList && row.classList.contains('talk')) ||
+                (uid && kookUidSpeaking.get(uid) === true)
+            );
 
             participants.push({
-                id: 'kook:' + rawName,
+                id: uid ? ('kook:' + uid) : ('kook:' + rawName),
+                uid: uid,
                 name: rawName,
                 avatarUrl: avatarUrl,
                 isSelf: isSelf,
@@ -1836,8 +2623,22 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             });
         }
 
-        const inVoiceChannel = !!voiceStatus || activePc || capturedTracks.size > 0;
-        return { inVoiceChannel, channelName, selfName, participants };
+        for (const uid of kookVoiceChannelUids) {
+            if (kookSelfUid && uid === kookSelfUid) continue;
+            if (participants.some((p) => p.uid === uid)) continue;
+            const info = lookupUserByIdOrAliases(uid);
+            if (!info || !info.name) continue;
+            participants.push({
+                id: 'kook:' + uid,
+                uid: uid,
+                name: info.name,
+                avatarUrl: info.avatarUrl || '',
+                isSelf: false,
+                isSpeaking: kookUidSpeaking.get(uid) === true
+            });
+        }
+
+        return { inVoiceChannel: true, channelName, selfName, participants };
     }
 
     function scrapeOopzVoiceState(activePc) {
@@ -1997,20 +2798,47 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             t.suppressed = !visibleSet.has(t);
         }
 
-        const activeTracks = visibleTrackRecords.filter((t) => (now - t.lastActiveAt) < 1200 || t.rms > 0.008);
-        const speakingDom = remoteParticipants.filter((p) => p.isSpeaking);
-        if (activeTracks.length === 1 && speakingDom.length === 1) {
-            trackParticipantMap.set(activeTracks[0].trackId, speakingDom[0].id);
+        // 1. Exact signaling/SDK UID <-> DOM participant matching first
+        for (const t of visibleTrackRecords) {
+            const exactUid = rtcTrackToUid.get(t.trackId) || '';
+            if (!exactUid) continue;
+            const exactP = remoteParticipants.find((p) =>
+                (p.uid && p.uid === exactUid) ||
+                p.id === (PLATFORM + ':' + exactUid)
+            );
+            if (exactP) {
+                trackParticipantMap.set(t.trackId, exactP.id);
+            }
         }
 
+        // 2. 1:1 speaking activity fallback only for still-unmapped tracks & participants
         const assignedParticipantIds = new Set(trackParticipantMap.values());
+        const unmappedActiveTracks = visibleTrackRecords.filter((t) =>
+            !trackParticipantMap.has(t.trackId) && ((now - t.lastActiveAt) < 1200 || t.rms > 0.008)
+        );
+        const unmappedSpeakingDom = remoteParticipants.filter((p) =>
+            !assignedParticipantIds.has(p.id) && p.isSpeaking
+        );
+        if (unmappedActiveTracks.length === 1 && unmappedSpeakingDom.length === 1) {
+            const uTrack = unmappedActiveTracks[0];
+            const uPart = unmappedSpeakingDom[0];
+            trackParticipantMap.set(uTrack.trackId, uPart.id);
+            assignedParticipantIds.add(uPart.id);
+            const exactUid = rtcTrackToUid.get(uTrack.trackId) || '';
+            if (exactUid) {
+                upsertNetworkUserEntry(exactUid, uPart.name, uPart.avatarUrl, false);
+            }
+        }
+
+        // 3. DOM order fallback only when neither exact participant nor network directory can resolve the track
         for (const t of visibleTrackRecords) {
-            if (!trackParticipantMap.has(t.trackId)) {
-                const candidate = remoteParticipants.find((p) => !assignedParticipantIds.has(p.id));
-                if (candidate) {
-                    trackParticipantMap.set(t.trackId, candidate.id);
-                    assignedParticipantIds.add(candidate.id);
-                }
+            if (trackParticipantMap.has(t.trackId)) continue;
+            const netHit = lookupNetworkUserForTrack(t);
+            if (netHit && netHit.name) continue;
+            const candidate = remoteParticipants.find((p) => !assignedParticipantIds.has(p.id));
+            if (candidate) {
+                trackParticipantMap.set(t.trackId, candidate.id);
+                assignedParticipantIds.add(candidate.id);
             }
         }
 
@@ -2051,7 +2879,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         const tracks = visibleTrackRecords.map((t, idx) => {
             const pId = trackParticipantMap.get(t.trackId);
             const p = pId ? participantById.get(pId) : null;
-            let netUser = !p ? lookupNetworkUserForTrack(t) : null;
+            let netUser = (!p || !p.name) ? lookupNetworkUserForTrack(t) : null;
 
             if (!p && (!netUser || !netUser.name) && channelRemoteUids.length > 0) {
                 let candUid = channelRemoteUids.find((u) => {
@@ -2069,13 +2897,21 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 }
             }
 
-            if (!p && (!netUser || !netUser.name)) {
+            if ((!p || !p.name) && (!netUser || !netUser.name)) {
                 hasUnresolvedTrack = true;
             }
+            const exactUid = rtcTrackToUid.get(t.trackId) || '';
             const resolvedName = (p && p.name) || (netUser && netUser.name) || ('发言人 ' + (idx + 1));
-            const resolvedId = p ? p.id : (netUser ? ('net:' + netUser.id) : ('track:' + t.trackId));
+            const resolvedId = (PLATFORM === 'discord' && isDiscordSnowflake(exactUid))
+                ? ('discord:' + exactUid)
+                : ((PLATFORM === 'kook' && isKookUserId(exactUid))
+                    ? ('kook:' + exactUid)
+                    : (p ? p.id : (netUser ? ('net:' + netUser.id) : ('track:' + t.trackId))));
             const rawAvatar = (p && p.avatarUrl) || (netUser && netUser.avatarUrl) || '';
             const resolvedAvatar = requestAvatarDataUrl(rawAvatar);
+            const gwSpeaking = exactUid
+                ? (PLATFORM === 'kook' ? (kookUidSpeaking.get(exactUid) === true) : (discordUidSpeaking.get(exactUid) === true))
+                : false;
             return {
                 trackSlot: t.slot,
                 trackId: t.trackId,
@@ -2083,7 +2919,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 speakerId: resolvedId,
                 displayName: resolvedName,
                 avatarUrl: resolvedAvatar,
-                isSpeaking: t.rms > 0.008 || (p ? p.isSpeaking : false)
+                isSpeaking: t.rms > 0.008 || (p ? p.isSpeaking : false) || gwSpeaking
             };
         });
 
@@ -2211,7 +3047,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 const activeCh = normalizeOopzChannelId(activeAgoraChannelId || oopzEnteredChannelId);
                 const chSet = activeCh ? oopzChannelMembers.get(activeCh) : null;
                 console.info(
-                    '[VoicierVoice v1.6.0] sdkSessions=' + activeSdkSessionCount +
+                    '[VoicierVoice v1.8.0] sdkSessions=' + activeSdkSessionCount +
                     ', sdkTracks=' + activeSdkRemoteTrackIds.size +
                     ', visibleTracks=' + state.tracks.length +
                     ', uids=' + state.tracks.map((x) => rtcTrackToUid.get(x.trackId) || '-').join('|') +
@@ -2237,13 +3073,37 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             value: () => {
                 const activeCh = normalizeOopzChannelId(activeAgoraChannelId || oopzEnteredChannelId);
                 const chSet = activeCh ? oopzChannelMembers.get(activeCh) : null;
+                const correlated = buildCorrelatedState();
                 return {
-                    version: '1.6.0',
+                    version: '1.8.0',
+                    platform: PLATFORM,
+                    wsOpen: wsOpen,
+                    bridgeAudioActive: isBridgeAudioActive(),
                     sdkSessions: activeSdkSessionCount,
                     sdkTracks: activeSdkRemoteTrackIds.size,
                     rtcTrackToUid: Array.from(rtcTrackToUid.entries()),
-                    activeChannelId: activeCh,
-                    selfUid: oopzSelfUid,
+                    activeChannelId: PLATFORM === 'kook' ? kookCurrentChannelId : activeCh,
+                    selfUid: PLATFORM === 'discord' ? discordSelfUid : (PLATFORM === 'kook' ? kookSelfUid : oopzSelfUid),
+                    discordSelfUid: discordSelfUid,
+                    discordVoiceGatewayHits: discordVoiceGatewayHits,
+                    discordSsrcToUid: Array.from(discordSsrcToUid.entries()),
+                    discordVoiceChannelUids: Array.from(discordVoiceChannelUids),
+                    kookSelfUid: kookSelfUid,
+                    kookCurrentChannelId: kookCurrentChannelId,
+                    kookVoiceGatewayHits: kookVoiceGatewayHits,
+                    kookSsrcToUid: Array.from(kookSsrcToUid.entries()),
+                    kookMidToUid: Array.from(kookMidToUid.entries()),
+                    kookConsumerIdToUid: Array.from(kookConsumerIdToUid.entries()),
+                    kookVoiceChannelUids: Array.from(kookVoiceChannelUids),
+                    managedAudioStates: Array.from(trackedAudioElements).map((el) => ({
+                        muted: el.muted,
+                        isConnected: el.isConnected,
+                        hasSrcObject: !!el.srcObject
+                    })),
+                    managedGainValues: Array.from(managedWebAudioGains).map((entry) => ({
+                        gain: entry && entry.gainNode ? entry.gainNode.gain.value : null,
+                        streamId: entry && entry.stream ? entry.stream.id : ''
+                    })),
                     channelMembersCount: chSet ? chSet.size : 0,
                     fetchApiHits: fetchApiHits,
                     fetchJsonHits: fetchJsonHits,
@@ -2251,7 +3111,13 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     avatarCacheSize: avatarDataUrlCache.size,
                     dirSize: networkUserDirectory.size,
                     aliasSize: userIdAliases.size,
-                    tracks: buildCorrelatedState().tracks
+                    state: {
+                        inVoiceChannel: correlated.inVoiceChannel,
+                        channelName: correlated.channelName,
+                        selfName: correlated.selfName,
+                        participants: correlated.participants
+                    },
+                    tracks: correlated.tracks
                 };
             }
         });
