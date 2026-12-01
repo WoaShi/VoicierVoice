@@ -10,10 +10,12 @@ namespace VoiceLockStudio.Services.System;
 public static class WindowsStartupService
 {
     private const string RunSubKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupApprovedRunSubKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     private const string AppValueName = "VoicierVoice";
 
     /// <summary>
-    /// Returns <see langword="true"/> when a startup entry for VoicierVoice exists in the current user's Run key.
+    /// Returns <see langword="true"/> when a valid, non-disabled startup entry for VoicierVoice
+    /// exists in the current user's Run key and points to an existing executable.
     /// </summary>
     public static bool IsStartupEnabled()
     {
@@ -21,7 +23,23 @@ public static class WindowsStartupService
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunSubKeyPath, writable: false);
             string? value = key?.GetValue(AppValueName) as string;
-            return !string.IsNullOrWhiteSpace(value);
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            if (IsDisabledInStartupApproved())
+            {
+                return false;
+            }
+
+            string? registeredExe = ExtractExecutablePathFromCommand(value);
+            if (!string.IsNullOrWhiteSpace(registeredExe) && !File.Exists(registeredExe))
+            {
+                return false;
+            }
+
+            return true;
         }
         catch
         {
@@ -53,6 +71,7 @@ public static class WindowsStartupService
                 }
 
                 key.SetValue(AppValueName, $"\"{exePath}\" --minimized", RegistryValueKind.String);
+                TryClearStartupApprovedDisabledState();
                 return true;
             }
 
@@ -63,6 +82,54 @@ public static class WindowsStartupService
         {
             return false;
         }
+    }
+
+    private static bool IsDisabledInStartupApproved()
+    {
+        try
+        {
+            using RegistryKey? approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunSubKeyPath, writable: false);
+            if (approvedKey?.GetValue(AppValueName) is byte[] bytes && bytes.Length > 0)
+            {
+                // Windows marks Task Manager / Settings disabled startup items with an odd first byte (e.g. 0x03).
+                return (bytes[0] & 0x01) != 0;
+            }
+        }
+        catch
+        {
+            // Ignore StartupApproved query errors.
+        }
+
+        return false;
+    }
+
+    private static void TryClearStartupApprovedDisabledState()
+    {
+        try
+        {
+            using RegistryKey? approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunSubKeyPath, writable: true);
+            if (approvedKey?.GetValue(AppValueName) is byte[] bytes && bytes.Length > 0 && (bytes[0] & 0x01) != 0)
+            {
+                approvedKey.DeleteValue(AppValueName, throwOnMissingValue: false);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of Task Manager disabled flag.
+        }
+    }
+
+    private static string? ExtractExecutablePathFromCommand(string command)
+    {
+        string trimmed = command.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int closing = trimmed.IndexOf('"', 1);
+            return closing > 1 ? trimmed.Substring(1, closing - 1) : null;
+        }
+
+        int space = trimmed.IndexOf(' ');
+        return space > 0 ? trimmed[..space] : trimmed;
     }
 
     private static string? ResolveExecutablePath()

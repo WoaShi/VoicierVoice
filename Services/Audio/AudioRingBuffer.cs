@@ -1,19 +1,30 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace VoiceLockStudio.Services.Audio;
 
 /// <summary>
 /// Lock-free, single-producer single-consumer (SPSC) ring buffer for 32-bit float PCM samples
 /// with zero heap allocations on read, write, and clear paths.
+/// Uses 32-bit wrapping counters (atomic on both 32-bit and 64-bit platforms) padded onto separate
+/// 64-byte cache lines to prevent cross-core false sharing.
 /// </summary>
 public sealed class AudioRingBuffer
 {
-    private readonly float[] _buffer;
-    private readonly int _mask;
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct PaddedCounters
+    {
+        [FieldOffset(0)]
+        public uint WriteCount;
 
-    private long _writeCount;
-    private long _readCount;
+        [FieldOffset(64)]
+        public uint ReadCount;
+    }
+
+    private readonly float[] _buffer;
+    private readonly uint _mask;
+    private PaddedCounters _counters;
 
     public AudioRingBuffer(int minCapacitySamples)
     {
@@ -23,13 +34,13 @@ public sealed class AudioRingBuffer
         }
 
         uint pow2 = BitOperations.RoundUpToPowerOf2((uint)Math.Max(2, minCapacitySamples));
-        if (pow2 > int.MaxValue)
+        if (pow2 > (1u << 30))
         {
-            throw new ArgumentOutOfRangeException(nameof(minCapacitySamples), "Capacity exceeds Int32 range.");
+            throw new ArgumentOutOfRangeException(nameof(minCapacitySamples), "Capacity exceeds maximum supported power-of-two size.");
         }
 
         Capacity = (int)pow2;
-        _mask = Capacity - 1;
+        _mask = pow2 - 1u;
         _buffer = GC.AllocateUninitializedArray<float>(Capacity);
         Array.Clear(_buffer);
     }
@@ -47,15 +58,10 @@ public sealed class AudioRingBuffer
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            long write = Volatile.Read(ref _writeCount);
-            long read = Volatile.Read(ref _readCount);
-            long diff = write - read;
-            if (diff <= 0)
-            {
-                return 0;
-            }
-
-            return diff > Capacity ? Capacity : (int)diff;
+            uint write = Volatile.Read(ref _counters.WriteCount);
+            uint read = Volatile.Read(ref _counters.ReadCount);
+            int diff = unchecked((int)(write - read));
+            return diff <= 0 ? 0 : (diff > Capacity ? Capacity : diff);
         }
     }
 
@@ -67,15 +73,14 @@ public sealed class AudioRingBuffer
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            long write = Volatile.Read(ref _writeCount);
-            long read = Volatile.Read(ref _readCount);
-            long used = write - read;
+            uint write = Volatile.Read(ref _counters.WriteCount);
+            uint read = Volatile.Read(ref _counters.ReadCount);
+            int used = unchecked((int)(write - read));
             if (used <= 0)
             {
                 return Capacity;
             }
-
-            return used >= Capacity ? 0 : Capacity - (int)used;
+            return used >= Capacity ? 0 : Capacity - used;
         }
     }
 
@@ -90,14 +95,15 @@ public sealed class AudioRingBuffer
             return 0;
         }
 
-        long write = _writeCount;
-        long read = Volatile.Read(ref _readCount);
-        int free = Capacity - (int)(write - read);
-        if (free <= 0)
+        uint write = _counters.WriteCount;
+        uint read = Volatile.Read(ref _counters.ReadCount);
+        uint used = unchecked(write - read);
+        if (used >= (uint)Capacity)
         {
             return 0;
         }
 
+        int free = Capacity - (int)used;
         int toWrite = Math.Min(source.Length, free);
         int startIndex = (int)(write & _mask);
         int firstPart = Math.Min(toWrite, Capacity - startIndex);
@@ -110,8 +116,8 @@ public sealed class AudioRingBuffer
             source.Slice(firstPart, secondPart).CopyTo(_buffer.AsSpan(0, secondPart));
         }
 
-        // Release semantics: ensure sample writes are visible before advancing _writeCount.
-        Volatile.Write(ref _writeCount, write + toWrite);
+        // Release semantics: ensure sample writes are visible before advancing WriteCount.
+        Volatile.Write(ref _counters.WriteCount, unchecked(write + (uint)toWrite));
         return toWrite;
     }
 
@@ -126,19 +132,20 @@ public sealed class AudioRingBuffer
             return 0;
         }
 
-        long read = _readCount;
-        long write = Volatile.Read(ref _writeCount);
-        int available = (int)(write - read);
-        if (available <= 0)
+        uint read = _counters.ReadCount;
+        uint write = Volatile.Read(ref _counters.WriteCount);
+        uint availableU = unchecked(write - read);
+        if (availableU == 0)
         {
             return 0;
         }
 
+        int available = availableU > (uint)Capacity ? Capacity : (int)availableU;
         int toRead = Math.Min(destination.Length, available);
         CopyOut(read, toRead, destination);
 
-        // Release semantics: ensure sample reads complete before freeing slots via _readCount.
-        Volatile.Write(ref _readCount, read + toRead);
+        // Release semantics: ensure sample reads complete before freeing slots via ReadCount.
+        Volatile.Write(ref _counters.ReadCount, unchecked(read + (uint)toRead));
         return toRead;
     }
 
@@ -152,14 +159,15 @@ public sealed class AudioRingBuffer
             return 0;
         }
 
-        long read = _readCount;
-        long write = Volatile.Read(ref _writeCount);
-        int available = (int)(write - read);
-        if (available <= 0)
+        uint read = _counters.ReadCount;
+        uint write = Volatile.Read(ref _counters.WriteCount);
+        uint availableU = unchecked(write - read);
+        if (availableU == 0)
         {
             return 0;
         }
 
+        int available = availableU > (uint)Capacity ? Capacity : (int)availableU;
         int toPeek = Math.Min(destination.Length, available);
         CopyOut(read, toPeek, destination);
         return toPeek;
@@ -175,16 +183,17 @@ public sealed class AudioRingBuffer
             return 0;
         }
 
-        long read = _readCount;
-        long write = Volatile.Read(ref _writeCount);
-        int available = (int)(write - read);
-        if (available <= 0)
+        uint read = _counters.ReadCount;
+        uint write = Volatile.Read(ref _counters.WriteCount);
+        uint availableU = unchecked(write - read);
+        if (availableU == 0)
         {
             return 0;
         }
 
+        int available = availableU > (uint)Capacity ? Capacity : (int)availableU;
         int toSkip = Math.Min(sampleCount, available);
-        Volatile.Write(ref _readCount, read + toSkip);
+        Volatile.Write(ref _counters.ReadCount, unchecked(read + (uint)toSkip));
         return toSkip;
     }
 
@@ -193,8 +202,8 @@ public sealed class AudioRingBuffer
     /// </summary>
     public void Clear()
     {
-        long write = Volatile.Read(ref _writeCount);
-        Volatile.Write(ref _readCount, write);
+        uint write = Volatile.Read(ref _counters.WriteCount);
+        Volatile.Write(ref _counters.ReadCount, write);
     }
 
     /// <summary>
@@ -202,13 +211,13 @@ public sealed class AudioRingBuffer
     /// </summary>
     public void Reset()
     {
-        Volatile.Write(ref _readCount, 0);
-        Volatile.Write(ref _writeCount, 0);
+        Volatile.Write(ref _counters.ReadCount, 0u);
+        Volatile.Write(ref _counters.WriteCount, 0u);
         Array.Clear(_buffer);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void CopyOut(long readCursor, int count, Span<float> destination)
+    private void CopyOut(uint readCursor, int count, Span<float> destination)
     {
         int startIndex = (int)(readCursor & _mask);
         int firstPart = Math.Min(count, Capacity - startIndex);

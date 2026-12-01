@@ -81,7 +81,8 @@
                     <RadioButton Grid.Column="0"
                                  GroupName="ComputeBackendGroup"
                                  Style="{StaticResource BackendOptionCardStyle}"
-                                 IsChecked="{Binding IsCpuBackendSelected, Mode=TwoWay}">
+                                 IsChecked="{Binding IsCpuBackendSelected, Mode=TwoWay}"
+                                 IsEnabled="{Binding CanSwitchComputeControls}">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=CpuBackendTitle}"
@@ -103,7 +104,8 @@
                     <RadioButton Grid.Column="2"
                                  GroupName="ComputeBackendGroup"
                                  Style="{StaticResource BackendOptionCardStyle}"
-                                 IsChecked="{Binding IsCudaBackendSelected, Mode=TwoWay}">
+                                 IsChecked="{Binding IsCudaBackendSelected, Mode=TwoWay}"
+                                 IsEnabled="{Binding CanSwitchComputeControls}">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=CudaBackendTitle}"

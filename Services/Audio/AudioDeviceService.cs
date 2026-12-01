@@ -65,18 +65,21 @@ public sealed class AudioDeviceService
         using var enumerator = new MMDeviceEnumerator();
         if (!string.IsNullOrWhiteSpace(deviceId))
         {
+            MMDevice? specific = null;
             try
             {
-                MMDevice specific = enumerator.GetDevice(deviceId);
+                specific = enumerator.GetDevice(deviceId);
                 if (specific.DataFlow == dataFlow && specific.State == DeviceState.Active)
                 {
                     return specific;
                 }
 
                 specific.Dispose();
+                specific = null;
             }
             catch
             {
+                try { specific?.Dispose(); } catch { }
                 // Fall back to default endpoint below.
             }
         }
@@ -118,7 +121,11 @@ public sealed class AudioDeviceService
         {
             using (device)
             {
-                string id = device.ID;
+                string? id = SafeGet(() => device.ID);
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    continue;
+                }
                 string friendlyName = SafeGet(() => device.FriendlyName) ?? id;
                 string deviceDesc = SafeGet(() => device.DeviceFriendlyName) ?? friendlyName;
 
@@ -126,7 +133,8 @@ public sealed class AudioDeviceService
                 int channels = 2;
                 try
                 {
-                    var mixFormat = device.AudioClient.MixFormat;
+                    using AudioClient audioClient = device.AudioClient;
+                    var mixFormat = audioClient.MixFormat;
                     sampleRate = mixFormat.SampleRate;
                     channels = mixFormat.Channels;
                 }

@@ -415,7 +415,11 @@ public sealed class AppStrings : ObservableObject
 
         if (rawDescription.StartsWith("Auto E-Cores", StringComparison.OrdinalIgnoreCase))
         {
-            int eCoreCount = topology.PhysicalCores.Count(c => c.IsEfficiencyCore);
+            int eCoreCount = topology.PhysicalCores.Count(c => c.IsRecommended);
+            if (eCoreCount <= 0)
+            {
+                eCoreCount = topology.PhysicalCores.Count(c => c.IsEfficiencyCore);
+            }
             return L($"自动锁定 E-Core {eCoreCount} 核", $"Auto E-Core, {eCoreCount} cores");
         }
 

@@ -90,7 +90,7 @@
                                      Tag="&#xE7F6;"
                                      Checked="OnNavItemChecked"
                                      Command="{Binding ToggleVoiceCommNavCommand}"
-                                     IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceComm, Mode=TwoWay}"
+                                     IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceComm, Mode=OneWay}"
                                      Content="{Binding Source={x:Static loc:AppStrings.Current}, Path=NavVoiceCommTitle}" />
 
                         <Border x:Name="VoiceCommSubMenuHost"
@@ -107,14 +107,14 @@
                                              Checked="OnNavItemChecked"
                                              Command="{Binding SelectVoiceCommPlatformCommand}"
                                              CommandParameter="{x:Static models:VoiceCommPlatform.Oopz}"
-                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommOopz}"
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommOopz, Mode=OneWay}"
                                              Content="Oopz" />
                                 <RadioButton GroupName="MainNavigationGroup"
                                              Style="{StaticResource NavigationRailSubItemStyle}"
                                              Checked="OnNavItemChecked"
                                              Command="{Binding SelectVoiceCommPlatformCommand}"
                                              CommandParameter="{x:Static models:VoiceCommPlatform.Kook}"
-                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommKook}">
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommKook, Mode=OneWay}">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="KOOK" VerticalAlignment="Center" />
                                         <Border Margin="6,0,0,0"
@@ -136,7 +136,7 @@
                                              Checked="OnNavItemChecked"
                                              Command="{Binding SelectVoiceCommPlatformCommand}"
                                              CommandParameter="{x:Static models:VoiceCommPlatform.Discord}"
-                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommDiscord}">
+                                             IsChecked="{Binding ActiveTab, Converter={StaticResource EnumToBoolConverter}, ConverterParameter=VoiceCommDiscord, Mode=OneWay}">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="Discord" VerticalAlignment="Center" />
                                         <Border Margin="6,0,0,0"

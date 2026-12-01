@@ -27,6 +27,8 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
     private const string CacheMagic = "VXLCACH2";
     private const uint CacheFormatVersion = 1;
 
+    private static readonly object OrtThreadCaptureLock = new();
+
     private readonly object _lifecycleLock = new();
     private readonly object _inferenceLock = new(); // Always acquire _lifecycleLock before _inferenceLock.
 
@@ -124,6 +126,8 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
     private OrtIoBinding? _ioBindingReset;
     private OrtIoBinding? _ioBindingA;
     private OrtIoBinding? _ioBindingB;
+    private OrtIoBinding? _cpuIoBindingA;
+    private OrtIoBinding? _cpuIoBindingB;
     private bool _useCudaIoBinding;
     private bool _needsCudaStateInit = true;
 
@@ -148,7 +152,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
     private bool _hasEnrolledVoiceprint;
     private bool _isSessionLoaded;
     private bool _isInitialized;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public string Name => $"VoxLock v2 ({_variant})";
     public int FrameSizeSamples => _doneSamples;
@@ -180,52 +184,78 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         lock (_lifecycleLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            ReleaseResources();
-            _lastOptions = options;
+            lock (_inferenceLock)
+            {
+                ReleaseResourcesLocked();
+            }
 
-            _manifest = OnnxSessionFactory.ResolveManifest(options);
-            _modelsRootDirectory = string.IsNullOrWhiteSpace(options.ModelsRootDirectory)
-                ? AppContext.BaseDirectory
-                : options.ModelsRootDirectory;
-            _requestedBackend = options.Backend;
-            _variant = options.VoxLockVariant;
+            try
+            {
+                _lastOptions = options;
+                _manifest = OnnxSessionFactory.ResolveManifest(options);
+                _modelsRootDirectory = string.IsNullOrWhiteSpace(options.ModelsRootDirectory)
+                    ? AppContext.BaseDirectory
+                    : options.ModelsRootDirectory;
+                _requestedBackend = options.Backend;
+                _variant = options.VoxLockVariant;
 
-            (string chunkModelKey, string enrollModelKey) = GetModelFilenamesForVariant(_variant);
-            _chunkEntry = OnnxSessionFactory.ResolveModelEntry(_manifest, chunkModelKey);
-            _enrollEntry = OnnxSessionFactory.ResolveModelEntry(_manifest, enrollModelKey);
-            _combinedModelSha256 = ComputeCombinedModelSha256(_enrollEntry.Sha256, _chunkEntry.Sha256);
+                (string chunkModelKey, string enrollModelKey) = GetModelFilenamesForVariant(_variant);
+                _chunkEntry = OnnxSessionFactory.ResolveModelEntry(_manifest, chunkModelKey);
+                _enrollEntry = OnnxSessionFactory.ResolveModelEntry(_manifest, enrollModelKey);
+                _combinedModelSha256 = ComputeCombinedModelSha256(_enrollEntry.Sha256, _chunkEntry.Sha256);
 
-            ModelAudioParams audio = _chunkEntry.AudioParams ?? throw new InvalidDataException(
-                $"Model '{_chunkEntry.Filename}' is missing audio_params in model_manifest.json.");
+                ModelAudioParams audio = _chunkEntry.AudioParams ?? throw new InvalidDataException(
+                    $"Model '{_chunkEntry.Filename}' is missing audio_params in model_manifest.json.");
 
-            _sampleRate = audio.SampleRate > 0
-                ? audio.SampleRate
-                : throw new InvalidDataException($"Model '{_chunkEntry.Filename}' has invalid sample_rate.");
-            _nFft = audio.NFft
-                ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing n_fft.");
-            _hopLength = audio.HopLength
-                ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing hop_length.");
-            _reflectPadSamples = audio.ReflectPadSamples
-                ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing reflect_pad_samples.");
-            _outputGain = (float)(audio.OutputGainMultiplier ?? -0.5);
-            _algorithmicLatencyMs = audio.AlgorithmicLatencyMs ?? 24.0;
+                _sampleRate = audio.SampleRate > 0
+                    ? audio.SampleRate
+                    : throw new InvalidDataException($"Model '{_chunkEntry.Filename}' has invalid sample_rate.");
+                _nFft = audio.NFft
+                    ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing n_fft.");
+                _hopLength = audio.HopLength
+                    ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing hop_length.");
+                _reflectPadSamples = audio.ReflectPadSamples
+                    ?? throw new InvalidDataException($"Model '{_chunkEntry.Filename}' is missing reflect_pad_samples.");
+                _outputGain = (float)(audio.OutputGainMultiplier ?? -0.5);
+                _algorithmicLatencyMs = audio.AlgorithmicLatencyMs ?? 24.0;
 
-            _hopsPerChunk = options.VoxLockHopsPerChunk == 2 ? 2 : DefaultHopsPerChunk;
-            _overlapSamples = Math.Max(0, _nFft - _hopLength);
-            _doneSamples = _hopsPerChunk * _hopLength;
-            _chunkInputSamples = _nFft + (_hopsPerChunk - 1) * _hopLength;
+                _hopsPerChunk = options.VoxLockHopsPerChunk == 2 ? 2 : DefaultHopsPerChunk;
+                _overlapSamples = Math.Max(0, _nFft - _hopLength);
+                _doneSamples = _hopsPerChunk * _hopLength;
+                _chunkInputSamples = _nFft + (_hopsPerChunk - 1) * _hopLength;
 
-            BuildPeriodicHannSquaredWindow(_nFft, audio.WindowType);
-            LoadChunkSessionLocked(options);
+                BuildPeriodicHannSquaredWindow(_nFft, audio.WindowType);
+                LoadChunkSessionLocked(options, publishLoaded: true);
 
-            Volatile.Write(ref _hasEnrolledVoiceprint, false);
-            Volatile.Write(ref _currentVoiceprint, null);
-            Volatile.Write(ref _isInitialized, true);
+                lock (_inferenceLock)
+                {
+                    Volatile.Write(ref _hasEnrolledVoiceprint, false);
+                    Volatile.Write(ref _currentVoiceprint, null);
+                    Volatile.Write(ref _isInitialized, true);
+                }
+            }
+            catch
+            {
+                lock (_inferenceLock)
+                {
+                    ReleaseResourcesLocked();
+                }
+                throw;
+            }
 
             // Auto-load or rebuild cached voiceprint if the default raw voice WAV already exists.
+            // Guard against corrupted WAV files so startup never bricks permanently.
             if (options.AutoLoadDefaultVoiceprint && File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
             {
-                LoadOrRebuildVoiceprintCache(VoiceprintStorage.DefaultUserRawVoiceWavPath, forceRebuild: false);
+                try
+                {
+                    LoadOrRebuildVoiceprintCache(VoiceprintStorage.DefaultUserRawVoiceWavPath, forceRebuild: false);
+                }
+                catch
+                {
+                    Volatile.Write(ref _hasEnrolledVoiceprint, false);
+                    Volatile.Write(ref _currentVoiceprint, null);
+                }
             }
         }
     }
@@ -287,103 +317,246 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
         bool hadVoiceprint = Volatile.Read(ref _hasEnrolledVoiceprint);
         VoiceprintProfileInfo? prevProfile = Volatile.Read(ref _currentVoiceprint);
+        string prevModelSha256 = _combinedModelSha256;
         float[]? preservedN = hadVoiceprint && _enrollNBuffer.Length > 0 ? _enrollNBuffer : null;
         float[]? preservedK = hadVoiceprint && _kBuffer.Length > 0 ? _kBuffer : null;
         float[]? preservedV = hadVoiceprint && _vBuffer.Length > 0 ? _vBuffer : null;
 
-        LoadChunkSessionLocked(options);
+        // Defer publishing _isSessionLoaded until voiceprint tensors are completely restored so live
+        // inference can never run against zero-initialized voiceprint buffers.
+        LoadChunkSessionLocked(options, publishLoaded: false);
 
-        if (!hadVoiceprint)
+        try
         {
-            return;
-        }
+            if (!hadVoiceprint)
+            {
+                lock (_inferenceLock)
+                {
+                    Volatile.Write(ref _isSessionLoaded, true);
+                }
+                return;
+            }
 
-        if (prevProfile is not null &&
-            File.Exists(prevProfile.CacheFilePath) &&
-            TryLoadCacheFile(prevProfile.CacheFilePath, expectedWavSha256: null, prevProfile.SourceWavPath, out VoiceprintProfileInfo? cached))
-        {
-            Volatile.Write(ref _currentVoiceprint, cached);
-            Volatile.Write(ref _hasEnrolledVoiceprint, true);
-            return;
-        }
+            if (prevProfile is not null && !string.IsNullOrEmpty(prevProfile.CacheFilePath))
+            {
+                string activeCachePath = VoiceprintStorage.GetCacheFilePath(_combinedModelSha256);
+                string? candidateCachePath = File.Exists(activeCachePath)
+                    ? activeCachePath
+                    : (File.Exists(prevProfile.CacheFilePath) ? prevProfile.CacheFilePath : null);
 
-        if (preservedN is not null && preservedN.Length == _enrollNBuffer.Length &&
-            preservedK is not null && preservedK.Length == _kBuffer.Length &&
-            preservedV is not null && preservedV.Length == _vBuffer.Length)
+                if (candidateCachePath is not null)
+                {
+                    string? currentWavHash = !string.IsNullOrWhiteSpace(prevProfile.SourceWavPath) && File.Exists(prevProfile.SourceWavPath)
+                        ? VoiceprintStorage.ComputeFileSha256Hex(prevProfile.SourceWavPath)
+                        : (!string.IsNullOrWhiteSpace(prevProfile.ContentSha256) ? prevProfile.ContentSha256 : null);
+
+                    if (!string.IsNullOrEmpty(currentWavHash) &&
+                        TryLoadCacheFile(candidateCachePath, currentWavHash, prevProfile.SourceWavPath, out VoiceprintProfileInfo? cached))
+                    {
+                        lock (_inferenceLock)
+                        {
+                            Volatile.Write(ref _currentVoiceprint, cached);
+                            Volatile.Write(ref _hasEnrolledVoiceprint, true);
+                            Volatile.Write(ref _isSessionLoaded, true);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            bool sameModelFamily = !string.IsNullOrEmpty(prevModelSha256) &&
+                                   string.Equals(prevModelSha256, _combinedModelSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (sameModelFamily &&
+                preservedN is not null && preservedN.Length == _enrollNBuffer.Length &&
+                preservedK is not null && preservedK.Length == _kBuffer.Length &&
+                preservedV is not null && preservedV.Length == _vBuffer.Length)
+            {
+                lock (_inferenceLock)
+                {
+                    preservedN.AsSpan().CopyTo(_enrollNBuffer);
+                    preservedK.AsSpan().CopyTo(_kBuffer);
+                    preservedV.AsSpan().CopyTo(_vBuffer);
+                    ResetRecurrentStateCoreLocked();
+                    RefreshCudaIoBindings();
+                    Volatile.Write(ref _currentVoiceprint, prevProfile);
+                    Volatile.Write(ref _hasEnrolledVoiceprint, true);
+                    Volatile.Write(ref _isSessionLoaded, true);
+                }
+                return;
+            }
+
+            string? rebuildWav = prevProfile is not null && File.Exists(prevProfile.SourceWavPath)
+                ? prevProfile.SourceWavPath
+                : (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath) ? VoiceprintStorage.DefaultUserRawVoiceWavPath : null);
+
+            if (rebuildWav is not null)
+            {
+                EnrollVoiceprintCore(rebuildWav);
+                lock (_inferenceLock)
+                {
+                    Volatile.Write(ref _isSessionLoaded, true);
+                }
+            }
+            else
+            {
+                lock (_inferenceLock)
+                {
+                    Volatile.Write(ref _hasEnrolledVoiceprint, false);
+                    Volatile.Write(ref _currentVoiceprint, null);
+                    Volatile.Write(ref _isSessionLoaded, true);
+                }
+            }
+        }
+        catch
         {
             lock (_inferenceLock)
             {
-                preservedN.AsSpan().CopyTo(_enrollNBuffer);
-                preservedK.AsSpan().CopyTo(_kBuffer);
-                preservedV.AsSpan().CopyTo(_vBuffer);
-                RefreshCudaIoBindings();
-                Volatile.Write(ref _currentVoiceprint, prevProfile);
-                Volatile.Write(ref _hasEnrolledVoiceprint, true);
+                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: false);
             }
-            return;
-        }
-
-        if (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
-        {
-            LoadOrRebuildVoiceprintCache(VoiceprintStorage.DefaultUserRawVoiceWavPath, forceRebuild: false);
-        }
-        else
-        {
-            Volatile.Write(ref _hasEnrolledVoiceprint, false);
-            Volatile.Write(ref _currentVoiceprint, null);
+            throw;
         }
     }
 
-    private void LoadChunkSessionLocked(AudioStageOptions options)
+    private void LoadChunkSessionLocked(AudioStageOptions options, bool publishLoaded)
     {
         int intraOpThreads = ResolveIntraOpThreads(options);
-        HashSet<int>? baselineThreads = (options.Backend == ComputeBackend.Cpu && intraOpThreads > 1)
-            ? CpuAffinityManager.CaptureCurrentOsThreadIds()
-            : null;
-
+        int cpuFallbackThreads = ResolveCpuIntraOpThreads(options);
         bool allowIntraOpSpinning = options.AllowOrtIntraOpSpinning && options.Backend == ComputeBackend.Cpu && intraOpThreads > 1;
-        _chunkSessionResult = OnnxSessionFactory.CreateSession(
-            _manifest!,
-            _chunkEntry!.Filename,
-            _modelsRootDirectory,
-            _requestedBackend,
-            intraOpThreads,
-            allowSpinning: allowIntraOpSpinning);
+        bool allowFallbackSpinning = options.AllowOrtIntraOpSpinning && cpuFallbackThreads > 1;
+        bool shouldBindOrtThreads = options.CpuAffinityMask != 0 && options.ElevateOrtThreadPriority;
 
-        _lastActiveProviderName = _chunkSessionResult.ActiveProviderName;
-        _lastProviderFallbackMessage = _chunkSessionResult.FallbackMessage;
-
-        _inBuf = GC.AllocateArray<float>(_chunkInputSamples + _doneSamples, pinned: true);
-        _olaBuffer = GC.AllocateArray<float>(_nFft + _doneSamples, pinned: true);
-
-        AllocateChunkTensors(_chunkEntry, _enrollEntry!);
-
-        _runOptions = new RunOptions();
-        _inLen = _overlapSamples;
-        _stateIsA = true;
-        _needsCudaStateInit = true;
-        _useCudaIoBinding = _chunkSessionResult.ActiveBackend == ComputeBackend.Cuda && TryInitializeCudaIoBindings();
-        Volatile.Write(ref _isSessionLoaded, true);
-
-        // Warm up chunk session immediately so lazy ORT arenas/threads are initialized before audio capture starts.
-        WarmupCore();
-
-        if (baselineThreads is not null)
+        try
         {
-            _ortWorkerThreadIds = CpuAffinityManager.GetNewProcessThreadIds(baselineThreads, intraOpThreads);
-            if (_ortWorkerThreadIds.Count > 0)
+            int effectiveCpuThreads = options.Backend == ComputeBackend.Cpu ? intraOpThreads : cpuFallbackThreads;
+            bool captureOrtThreads = shouldBindOrtThreads && effectiveCpuThreads > 1;
+            HashSet<int>? baselineThreads = null;
+
+            if (captureOrtThreads)
             {
-                new CpuAffinityManager().BindSpecificThreads(
-                    _ortWorkerThreadIds,
-                    options.CpuAffinityMask,
-                    options.ProcessorGroup,
-                    ThreadPriority.Highest);
-                if (options.CpuAffinityMask != 0)
+                Monitor.Enter(OrtThreadCaptureLock);
+            }
+
+            try
+            {
+                if (captureOrtThreads)
                 {
-                    _lastBoundCoreMask = options.CpuAffinityMask;
-                    _lastBoundProcessorGroup = options.ProcessorGroup;
+                    baselineThreads = CpuAffinityManager.CaptureCurrentOsThreadIds();
+                }
+
+                _chunkSessionResult = OnnxSessionFactory.CreateSession(
+                    _manifest!,
+                    _chunkEntry!.Filename,
+                    _modelsRootDirectory,
+                    _requestedBackend,
+                    intraOpThreads,
+                    allowSpinning: allowIntraOpSpinning,
+                    cpuFallbackIntraOpThreads: cpuFallbackThreads,
+                    cpuFallbackAllowSpinning: allowFallbackSpinning);
+
+                // If CUDA fell back to CPU while FP16 was selected, switch to INT8 on CPU (2.5x faster than CPU FP16).
+                if (_requestedBackend == ComputeBackend.Cuda &&
+                    _chunkSessionResult.FellBackToCpu &&
+                    _variant == VoxLockModelVariant.Fp16)
+                {
+                    string? preservedFallbackMsg = _chunkSessionResult.FallbackMessage;
+                    try
+                    {
+                        ModelEntry int8Chunk = OnnxSessionFactory.ResolveModelEntry(_manifest!, "chunk_int8.onnx");
+                        ModelEntry int8Enroll = OnnxSessionFactory.ResolveModelEntry(_manifest!, "enroll.onnx");
+                        OnnxSessionResult int8Result = OnnxSessionFactory.CreateSession(
+                            _manifest!,
+                            int8Chunk.Filename,
+                            _modelsRootDirectory,
+                            ComputeBackend.Cpu,
+                            cpuFallbackThreads,
+                            allowSpinning: allowFallbackSpinning);
+
+                        _chunkSessionResult.Dispose();
+                        _variant = VoxLockModelVariant.Int8;
+                        _lastOptions = options with { VoxLockVariant = VoxLockModelVariant.Int8 };
+                        _chunkEntry = int8Chunk;
+                        _enrollEntry = int8Enroll;
+                        _combinedModelSha256 = ComputeCombinedModelSha256(_enrollEntry.Sha256, _chunkEntry.Sha256);
+                        _chunkSessionResult = new OnnxSessionResult(
+                            session: int8Result.Session,
+                            modelEntry: int8Result.ModelEntry,
+                            resolvedModelPath: int8Result.ResolvedModelPath,
+                            requestedBackend: ComputeBackend.Cuda,
+                            activeBackend: ComputeBackend.Cpu,
+                            activeProviderName: int8Result.ActiveProviderName,
+                            fallbackMessage: preservedFallbackMsg);
+                    }
+                    catch
+                    {
+                        // Keep original CPU fallback session if INT8 fallback is unavailable.
+                    }
+                }
+
+                _lastActiveProviderName = _chunkSessionResult.ActiveProviderName;
+                _lastProviderFallbackMessage = _chunkSessionResult.FallbackMessage;
+
+                _inBuf = GC.AllocateArray<float>(_chunkInputSamples + _doneSamples, pinned: true);
+                _olaBuffer = GC.AllocateArray<float>(_nFft + _doneSamples, pinned: true);
+
+                AllocateChunkTensors(_chunkEntry, _enrollEntry!);
+
+                _runOptions = new RunOptions();
+                _inLen = _overlapSamples;
+                _stateIsA = true;
+                _needsCudaStateInit = true;
+                _useCudaIoBinding = _chunkSessionResult.ActiveBackend == ComputeBackend.Cuda && TryInitializeCudaIoBindings();
+                if (!_useCudaIoBinding)
+                {
+                    TryInitializeCpuIoBindings();
+                }
+
+                // Warm up chunk session immediately so lazy ORT arenas/threads are initialized before audio capture starts.
+                WarmupCore();
+
+                if (baselineThreads is not null && _chunkSessionResult.ActiveBackend == ComputeBackend.Cpu)
+                {
+                    // ORT Eigen thread pool spawns (IntraOpNumThreads - 1) OS worker threads; the calling thread is thread 0.
+                    int expectedOrtWorkers = Math.Max(0, effectiveCpuThreads - 1);
+                    if (expectedOrtWorkers > 0)
+                    {
+                        _ortWorkerThreadIds = CpuAffinityManager.GetNewProcessThreadIds(baselineThreads, expectedOrtWorkers);
+                        if (_ortWorkerThreadIds.Count > 0)
+                        {
+                            new CpuAffinityManager().BindSpecificThreads(
+                                _ortWorkerThreadIds,
+                                options.CpuAffinityMask,
+                                options.ProcessorGroup,
+                                ThreadPriority.Highest);
+                            _lastBoundCoreMask = options.CpuAffinityMask;
+                            _lastBoundProcessorGroup = options.ProcessorGroup;
+                        }
+                    }
                 }
             }
+            finally
+            {
+                if (captureOrtThreads)
+                {
+                    Monitor.Exit(OrtThreadCaptureLock);
+                }
+            }
+
+            if (publishLoaded)
+            {
+                lock (_inferenceLock)
+                {
+                    Volatile.Write(ref _isSessionLoaded, true);
+                }
+            }
+        }
+        catch
+        {
+            lock (_inferenceLock)
+            {
+                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: false);
+            }
+            throw;
         }
     }
 
@@ -468,7 +641,8 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
         lock (_inferenceLock)
         {
-            if (_disposed || !Volatile.Read(ref _isInitialized) || _chunkSessionResult is null || _runOptions is null)
+            if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded) ||
+                _chunkSessionResult is null || _runOptions is null)
             {
                 output.Clear();
                 return;
@@ -485,7 +659,12 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 return;
             }
 
-            input.CopyTo(_inBuf.AsSpan(_inLen, _doneSamples));
+            Span<float> dstIn = _inBuf.AsSpan(_inLen, _doneSamples);
+            for (int i = 0; i < _doneSamples; i++)
+            {
+                float s = input[i];
+                dstIn[i] = float.IsFinite(s) ? s : 0f;
+            }
             _inLen += _doneSamples;
 
             bool emittedOutput = false;
@@ -509,6 +688,24 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 ReadOnlySpan<float> frames = (_useCudaIoBinding && _cudaPinnedFrames is not null)
                     ? _cudaPinnedFrames.GetTensorDataAsSpan<float>()
                     : _framesBuffer.AsSpan();
+
+                bool framesFinite = true;
+                for (int i = 0; i < frames.Length; i++)
+                {
+                    if (!float.IsFinite(frames[i]))
+                    {
+                        framesFinite = false;
+                        break;
+                    }
+                }
+
+                if (!framesFinite)
+                {
+                    ResetStateCoreLocked();
+                    output.Clear();
+                    return;
+                }
+
                 float[] ola = _olaBuffer;
                 int nFft = _nFft;
                 int hop = _hopLength;
@@ -542,34 +739,46 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
     {
         lock (_inferenceLock)
         {
-            if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded))
+            if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded) ||
+                _chunkSessionResult is null)
             {
                 return;
             }
 
-            Array.Clear(_inBuf);
-            Array.Clear(_olaBuffer);
-            Array.Clear(_wavBuffer);
-            Array.Clear(_framesBuffer);
-            _cudaPinnedWav?.GetTensorMutableDataAsSpan<float>().Clear();
-            _cudaPinnedFrames?.GetTensorMutableDataAsSpan<float>().Clear();
-            Array.Clear(_hBufferA);
-            Array.Clear(_hBufferB);
-            Array.Clear(_cBufferA);
-            Array.Clear(_cBufferB);
+            ResetStateCoreLocked();
+        }
+    }
 
-            // Pre-seed overlap tail (384 zeros) so the very first chunk has S = 384 + K*128 samples with zero cold stall.
-            _inLen = _overlapSamples;
-            _stateIsA = true;
-            _needsCudaStateInit = true;
+    private void ResetStateCoreLocked()
+    {
+        Array.Clear(_inBuf);
+        Array.Clear(_olaBuffer);
+        Array.Clear(_wavBuffer);
+        Array.Clear(_framesBuffer);
+        _cudaPinnedWav?.GetTensorMutableDataAsSpan<float>().Clear();
+        _cudaPinnedFrames?.GetTensorMutableDataAsSpan<float>().Clear();
+        ResetRecurrentStateCoreLocked();
+        // Pre-seed overlap tail (384 zeros) so the very first chunk has S = 384 + K*128 samples with zero cold stall.
+        _inLen = _overlapSamples;
+    }
 
-            if (_ortHA is not null && _ortHB is not null && _ortCA is not null && _ortCB is not null)
-            {
-                _inputValues[_hInputSlot] = _ortHA;
-                _inputValues[_cInputSlot] = _ortCA;
-                _outputValues[_hOutputSlot] = _ortHB;
-                _outputValues[_cOutputSlot] = _ortCB;
-            }
+    private void ResetRecurrentStateCoreLocked()
+    {
+        Array.Clear(_hBufferA);
+        Array.Clear(_hBufferB);
+        Array.Clear(_cBufferA);
+        Array.Clear(_cBufferB);
+
+        _stateIsA = true;
+        _needsCudaStateInit = true;
+
+        if (_ortHA is not null && _ortHB is not null && _ortCA is not null && _ortCB is not null &&
+            _inputValues.Length > _cInputSlot && _outputValues.Length > _cOutputSlot)
+        {
+            _inputValues[_hInputSlot] = _ortHA;
+            _inputValues[_cInputSlot] = _ortCA;
+            _outputValues[_hOutputSlot] = _ortHB;
+            _outputValues[_cOutputSlot] = _ortCB;
         }
     }
 
@@ -636,7 +845,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             if (_disposed ||
                 !Volatile.Read(ref _isInitialized) ||
                 !Volatile.Read(ref _isSessionLoaded) ||
-                _requestedBackend != ComputeBackend.Cpu ||
+                _chunkSessionResult?.ActiveBackend != ComputeBackend.Cpu ||
                 _ortWorkerThreadIds.Count == 0 ||
                 (_lastBoundCoreMask == coreMask && _lastBoundProcessorGroup == processorGroup))
             {
@@ -698,7 +907,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             {
                 RunChunkInference();
             }
-            ResetState();
+            ResetStateCoreLocked();
         }
     }
 
@@ -708,21 +917,22 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         if (_useCudaIoBinding && _runOptions is not null && _chunkSessionResult is not null)
         {
             OrtIoBinding? binding;
+            bool nextNeedsInit = false;
+            bool nextStateIsA;
             if (_needsCudaStateInit)
             {
                 binding = _ioBindingReset;
-                _needsCudaStateInit = false;
-                _stateIsA = false;
+                nextStateIsA = false;
             }
             else if (_stateIsA)
             {
                 binding = _ioBindingA;
-                _stateIsA = false;
+                nextStateIsA = false;
             }
             else
             {
                 binding = _ioBindingB;
-                _stateIsA = true;
+                nextStateIsA = true;
             }
 
             if (binding is not null)
@@ -731,11 +941,21 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 binding.BindInput(_wavInputName, _cudaPinnedWav ?? _ortWav!);
                 _chunkSessionResult.Session.RunWithBinding(_runOptions, binding);
                 binding.SynchronizeBoundOutputs();
+                _needsCudaStateInit = nextNeedsInit;
+                _stateIsA = nextStateIsA;
                 return;
             }
         }
 
-        _chunkSessionResult!.Session.Run(_runOptions!, _inputNames, _inputValues, _outputNames, _outputValues);
+        OrtIoBinding? cpuBinding = _stateIsA ? _cpuIoBindingA : _cpuIoBindingB;
+        if (cpuBinding is not null)
+        {
+            _chunkSessionResult!.Session.RunWithBinding(_runOptions!, cpuBinding);
+        }
+        else
+        {
+            _chunkSessionResult!.Session.Run(_runOptions!, _inputNames, _inputValues, _outputNames, _outputValues);
+        }
 
         _stateIsA = !_stateIsA;
         if (_stateIsA)
@@ -766,15 +986,26 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             return 1;
         }
 
-        if (options.Backend == ComputeBackend.Cpu && options.CpuAffinityMask != 0)
+        return ResolveCpuIntraOpThreads(options);
+    }
+
+    private static int ResolveCpuIntraOpThreads(AudioStageOptions options)
+    {
+        if (options.OrtIntraOpThreads >= 1)
+        {
+            return Math.Clamp(options.OrtIntraOpThreads, 1, 8);
+        }
+
+        bool isLowLatency = options.VoxLockHopsPerChunk == 2;
+        if (options.CpuAffinityMask != 0)
         {
             // A 27.3M BSRNN at 32 ms chunk runs in ~20 ms on 3 E-Cores, whereas 16 ms low-latency mode benefits from up to 4 P-Core threads.
             int coreCount = BitOperations.PopCount(options.CpuAffinityMask);
-            int maxThreads = options.VoxLockHopsPerChunk <= 2 ? 4 : 3;
+            int maxThreads = isLowLatency ? 4 : 3;
             return Math.Clamp(coreCount, 1, maxThreads);
         }
 
-        return options.VoxLockHopsPerChunk <= 2 ? 4 : 3;
+        return isLowLatency ? 4 : 3;
     }
 
     public void Dispose()
@@ -789,7 +1020,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             lock (_inferenceLock)
             {
                 _disposed = true;
-                ReleaseResources();
+                ReleaseResourcesLocked();
             }
         }
     }
@@ -870,6 +1101,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             enrollNData.AsSpan().CopyTo(_enrollNBuffer);
             kData.AsSpan().CopyTo(_kBuffer);
             vData.AsSpan().CopyTo(_vBuffer);
+            ResetRecurrentStateCoreLocked();
             RefreshCudaIoBindings();
             Volatile.Write(ref _currentVoiceprint, profile);
             Volatile.Write(ref _hasEnrolledVoiceprint, true);
@@ -920,6 +1152,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 enrollNData.AsSpan().CopyTo(_enrollNBuffer);
                 kData.AsSpan().CopyTo(_kBuffer);
                 vData.AsSpan().CopyTo(_vBuffer);
+                ResetRecurrentStateCoreLocked();
                 RefreshCudaIoBindings();
                 Volatile.Write(ref _currentVoiceprint, null);
                 Volatile.Write(ref _hasEnrolledVoiceprint, true);
@@ -967,6 +1200,11 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             [ovEnrollIn],
             [enrollNOutDesc.Name, kOutDesc.Name, vOutDesc.Name],
             [ovEnrollNOut, ovKOut, ovVOut]);
+
+        if (!AreAllFinite(tempEnrollN) || !AreAllFinite(tempK) || !AreAllFinite(tempV))
+        {
+            throw new InvalidDataException("Enrollment model produced non-finite voiceprint tensors.");
+        }
 
         return (tempEnrollN, tempK, tempV);
     }
@@ -1248,6 +1486,57 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
     }
 
+    private void TryInitializeCpuIoBindings()
+    {
+        if (_chunkSessionResult is null ||
+            _ortWav is null || _ortEnrollN is null || _ortK is null || _ortV is null ||
+            _ortHA is null || _ortHB is null || _ortCA is null || _ortCB is null || _ortFrames is null)
+        {
+            return;
+        }
+
+        OrtIoBinding? bindingA = null;
+        OrtIoBinding? bindingB = null;
+        try
+        {
+            InferenceSession session = _chunkSessionResult.Session;
+            bindingA = session.CreateIoBinding();
+            bindingB = session.CreateIoBinding();
+
+            bindingA.BindInput(_wavInputName, _ortWav);
+            bindingA.BindInput(_enrollNInputName, _ortEnrollN);
+            bindingA.BindInput(_kInputName, _ortK);
+            bindingA.BindInput(_vInputName, _ortV);
+            bindingA.BindInput(_hInputName, _ortHA);
+            bindingA.BindInput(_cInputName, _ortCA);
+            bindingA.BindOutput(_framesOutputName, _ortFrames);
+            bindingA.BindOutput(_hOutputName, _ortHB);
+            bindingA.BindOutput(_cOutputName, _ortCB);
+
+            bindingB.BindInput(_wavInputName, _ortWav);
+            bindingB.BindInput(_enrollNInputName, _ortEnrollN);
+            bindingB.BindInput(_kInputName, _ortK);
+            bindingB.BindInput(_vInputName, _ortV);
+            bindingB.BindInput(_hInputName, _ortHB);
+            bindingB.BindInput(_cInputName, _ortCB);
+            bindingB.BindOutput(_framesOutputName, _ortFrames);
+            bindingB.BindOutput(_hOutputName, _ortHA);
+            bindingB.BindOutput(_cOutputName, _ortCA);
+
+            _cpuIoBindingA = bindingA;
+            _cpuIoBindingB = bindingB;
+        }
+        catch
+        {
+            bindingA?.Dispose();
+            bindingB?.Dispose();
+            if (!ReferenceEquals(_cpuIoBindingA, bindingA)) _cpuIoBindingA?.Dispose();
+            if (!ReferenceEquals(_cpuIoBindingB, bindingB)) _cpuIoBindingB?.Dispose();
+            _cpuIoBindingA = null;
+            _cpuIoBindingB = null;
+        }
+    }
+
     private static IntPtr ResolveCudaMemcpyFunction()
     {
         int state = Volatile.Read(ref _cudaMemcpyLookupState);
@@ -1255,9 +1544,15 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         {
             return Volatile.Read(ref _cudaMemcpyFnPtr);
         }
-        if (state == -1)
+
+        // Prefer cudart64_110.dll (matching ORT 1.17.1 CUDA 11.8) before enumerating other cudart64_* modules.
+        IntPtr hCudart110 = NativeCudaMethods.GetModuleHandleW("cudart64_110.dll");
+        if (hCudart110 != IntPtr.Zero &&
+            NativeLibrary.TryGetExport(hCudart110, "cudaMemcpy", out IntPtr fn110))
         {
-            return IntPtr.Zero;
+            Volatile.Write(ref _cudaMemcpyFnPtr, fn110);
+            Volatile.Write(ref _cudaMemcpyLookupState, 1);
+            return fn110;
         }
 
         try
@@ -1277,11 +1572,17 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
         catch
         {
-            // Ignore module enumeration failures; fallback safely to ORT host binding.
+            // Transient module-snapshot failure (e.g. ERROR_PARTIAL_COPY): do not permanently latch failure.
+            return IntPtr.Zero;
         }
 
-        Volatile.Write(ref _cudaMemcpyLookupState, -1);
         return IntPtr.Zero;
+    }
+
+    private static class NativeCudaMethods
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr GetModuleHandleW(string lpModuleName);
     }
 
     private static unsafe bool TryCudaMemcpyHostToDevice(ReadOnlySpan<float> hostSrc, OrtMemoryAllocation? cudaAlloc)
@@ -1303,8 +1604,10 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             return false;
         }
 
+        bool refAdded = false;
         try
         {
+            cudaAlloc.DangerousAddRef(ref refAdded);
             var cudaMemcpy = (delegate* unmanaged[Cdecl]<IntPtr, IntPtr, nuint, int, int>)fnPtr;
             fixed (float* pSrc = &MemoryMarshal.GetReference(hostSrc))
             {
@@ -1314,6 +1617,13 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         catch
         {
             return false;
+        }
+        finally
+        {
+            if (refAdded)
+            {
+                cudaAlloc.DangerousRelease();
+            }
         }
     }
 
@@ -1529,10 +1839,33 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             Directory.CreateDirectory(dir);
         }
 
-        WaveFormat format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 1);
-        using var writer = new WaveFileWriter(destinationPath, format);
-        writer.WriteSamples(monoSamples, 0, monoSamples.Length);
-        writer.Flush();
+        string tempPath = $"{destinationPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            WaveFormat format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 1);
+            using (var writer = new WaveFileWriter(tempPath, format))
+            {
+                writer.WriteSamples(monoSamples, 0, monoSamples.Length);
+                writer.Flush();
+            }
+
+            File.Move(tempPath, destinationPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
+            }
+            throw;
+        }
     }
 
     internal static float[] SelectLoudestOrPadWindow(
@@ -1548,6 +1881,15 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
 
         int searchSamples = Math.Min(mono16k.Length, MaxEnrollSearchSeconds * Math.Max(1, sampleRate));
+        // Sanitize any non-finite input samples so corrupt WAVs cannot poison enrollment tensors.
+        for (int i = 0; i < searchSamples; i++)
+        {
+            if (!float.IsFinite(mono16k[i]))
+            {
+                mono16k[i] = 0f;
+            }
+        }
+
         int totalFrames = searchSamples / frameHop;
         if (totalFrames == 0)
         {
@@ -1665,7 +2007,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         // Long enrollment (> targetSamples): select the cleanest, most speech-active window while
         // suppressing transient clipping/cough spikes.
         int framesInWindow = targetSamples / frameHop;
-        if (totalFrames <= framesInWindow)
+        if (framesInWindow <= 0 || totalFrames <= framesInWindow)
         {
             trimmed.Slice(0, targetSamples).CopyTo(window);
             return window;
@@ -1721,7 +2063,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             }
         }
 
-        int sampleStart = bestFrameStart * frameHop;
+        int sampleStart = Math.Clamp(bestFrameStart * frameHop, 0, Math.Max(0, mono16k.Length - targetSamples));
         mono16k.AsSpan(sampleStart, targetSamples).CopyTo(window);
         return window;
     }
@@ -1744,26 +2086,44 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             Directory.CreateDirectory(dir);
         }
 
-        string tempPath = $"{cachePath}.{Environment.ProcessId}.tmp";
-        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
+        string tempPath = $"{cachePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            writer.Write(Encoding.ASCII.GetBytes(CacheMagic));
-            writer.Write(CacheFormatVersion);
-            writer.Write(enrollModelSha256);
-            writer.Write(chunkModelSha256);
-            writer.Write(combinedModelSha256);
-            writer.Write(sourceWavSha256);
-            writer.Write(enrolledAtUtc.UtcTicks);
-            writer.Write(sourceDurationSeconds);
+            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
+            {
+                writer.Write(Encoding.ASCII.GetBytes(CacheMagic));
+                writer.Write(CacheFormatVersion);
+                writer.Write(enrollModelSha256);
+                writer.Write(chunkModelSha256);
+                writer.Write(combinedModelSha256);
+                writer.Write(sourceWavSha256);
+                writer.Write(enrolledAtUtc.UtcTicks);
+                writer.Write(sourceDurationSeconds);
 
-            WriteTensorPayload(writer, _enrollNShape, enrollNData);
-            WriteTensorPayload(writer, _kShape, kData);
-            WriteTensorPayload(writer, _vShape, vData);
-            writer.Flush();
+                WriteTensorPayload(writer, _enrollNShape, enrollNData);
+                WriteTensorPayload(writer, _kShape, kData);
+                WriteTensorPayload(writer, _vShape, vData);
+                writer.Flush();
+            }
+
+            File.Move(tempPath, cachePath, overwrite: true);
         }
-
-        File.Move(tempPath, cachePath, overwrite: true);
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
+            }
+            throw;
+        }
     }
 
     private bool TryLoadCacheFile(
@@ -1798,6 +2158,14 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             long enrolledTicks = reader.ReadInt64();
             double durationSeconds = reader.ReadDouble();
 
+            if (enrolledTicks < DateTimeOffset.MinValue.Ticks ||
+                enrolledTicks > DateTimeOffset.MaxValue.Ticks ||
+                !double.IsFinite(durationSeconds) ||
+                durationSeconds < 0.0)
+            {
+                return false;
+            }
+
             if (!string.Equals(enrollSha, _enrollEntry!.Sha256, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(chunkSha, _chunkEntry!.Sha256, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(combinedSha, _combinedModelSha256, StringComparison.OrdinalIgnoreCase))
@@ -1821,11 +2189,23 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 return false;
             }
 
+            // Ensure no unexpected trailing corruption and every float element is finite BEFORE mutating live buffers.
+            if (fs.Position != fs.Length ||
+                !AreAllFinite(tempEnrollN) ||
+                !AreAllFinite(tempK) ||
+                !AreAllFinite(tempV))
+            {
+                return false;
+            }
+
+            DateTimeOffset enrolledAtUtc = new(enrolledTicks, TimeSpan.Zero);
+
             lock (_inferenceLock)
             {
                 tempEnrollN.AsSpan().CopyTo(_enrollNBuffer);
                 tempK.AsSpan().CopyTo(_kBuffer);
                 tempV.AsSpan().CopyTo(_vBuffer);
+                ResetRecurrentStateCoreLocked();
                 RefreshCudaIoBindings();
             }
 
@@ -1833,7 +2213,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 SourceWavPath: sourceWavPath,
                 CacheFilePath: cachePath,
                 ContentSha256: wavSha,
-                EnrolledAtUtc: new DateTimeOffset(enrolledTicks, TimeSpan.Zero),
+                EnrolledAtUtc: enrolledAtUtc,
                 SourceDurationSeconds: durationSeconds,
                 LoadedFromCache: true);
 
@@ -1843,6 +2223,18 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         {
             return false;
         }
+    }
+
+    private static bool AreAllFinite(ReadOnlySpan<float> values)
+    {
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!float.IsFinite(values[i]))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void WriteTensorPayload(BinaryWriter writer, long[] shape, float[] data)
@@ -1927,7 +2319,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             $"No tensor descriptor matching shape [{string.Join(", ", targetShape)}] found in model_manifest.json.");
     }
 
-    private void ReleaseResources()
+    private void ReleaseResourcesLocked()
     {
         Volatile.Write(ref _isInitialized, false);
         _lastOptions = null;
@@ -1944,6 +2336,11 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             Volatile.Write(ref _hasEnrolledVoiceprint, false);
             Volatile.Write(ref _currentVoiceprint, null);
         }
+
+        _cpuIoBindingA?.Dispose();
+        _cpuIoBindingB?.Dispose();
+        _cpuIoBindingA = null;
+        _cpuIoBindingB = null;
 
         DisposeCudaIoBindings();
 

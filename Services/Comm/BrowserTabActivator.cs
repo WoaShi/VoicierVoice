@@ -14,23 +14,30 @@ namespace VoiceLockStudio.Services.Comm;
 /// </summary>
 public static class BrowserTabActivator
 {
-    private static readonly string[] SupportedBrowserProcessNames =
-    [
+    private static readonly HashSet<string> SupportedBrowserProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
         "msedge",
+        "msedge_beta",
+        "msedge_dev",
         "chrome",
+        "chrome_beta",
+        "chromium",
         "firefox",
+        "firefox-esr",
         "zen",
         "brave",
         "opera",
+        "opera_gx",
         "vivaldi",
         "floorp",
         "waterfox",
         "librewolf",
         "arc",
         "360chrome",
+        "360se",
         "qqbrowser",
         "centbrowser"
-    ];
+    };
 
     public static bool TryActivateExistingPlatformTab(
         VoiceCommPlatform platform,
@@ -133,7 +140,7 @@ public static class BrowserTabActivator
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                using Process? _ = Process.Start(new ProcessStartInfo
                 {
                     FileName = browserExecutablePath,
                     UseShellExecute = true
@@ -170,10 +177,18 @@ public static class BrowserTabActivator
 
         if (!openedNewWindow)
         {
+            if (NativeMethods.GetForegroundWindow() != hwnd)
+            {
+                return false;
+            }
             SendCtrlKeyCombo(NativeMethods.VkT);
             Thread.Sleep(200);
         }
 
+        if (NativeMethods.GetForegroundWindow() != hwnd)
+        {
+            return false;
+        }
         SendCtrlKeyCombo(NativeMethods.VkL);
         Thread.Sleep(100);
 
@@ -184,6 +199,11 @@ public static class BrowserTabActivator
 
         SendUnicodeString(internalUrl);
         Thread.Sleep(60);
+
+        if (NativeMethods.GetForegroundWindow() != hwnd)
+        {
+            return false;
+        }
         SendVirtualKey(NativeMethods.VkReturn);
         return true;
     }
@@ -213,64 +233,126 @@ public static class BrowserTabActivator
         return NativeMethods.GetForegroundWindow() == hwnd;
     }
 
-    private static bool TrySelectMatchingUiaTabByPredicate(IntPtr hwnd, Func<string?, bool> predicate)
+    private static bool TrySelectMatchingUiaTabByPredicate(IntPtr hwnd, Func<string?, bool> predicate) =>
+        TrySelectMatchingUiaTabCore(hwnd, predicate);
+
+    private static bool TrySelectMatchingUiaTabCore(IntPtr hwnd, Func<string?, bool> predicate)
     {
+        const int MaxDepth = 12;
+        const int MaxVisitedNodes = 800;
+
         try
         {
-            AutomationElement root = AutomationElement.FromHandle(hwnd);
+            AutomationElement? root = AutomationElement.FromHandle(hwnd);
             if (root is null)
             {
                 return false;
             }
 
-            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
-            AutomationElementCollection tabs = root.FindAll(TreeScope.Descendants, tabCond);
+            TreeWalker walker = TreeWalker.ControlViewWalker;
+            // BFS finds shallow tab-strip TabItems quickly without getting trapped inside large bookmark/toolbar subtrees.
+            var queue = new Queue<(AutomationElement Element, int Depth)>(64);
+            queue.Enqueue((root, 0));
+            int visited = 0;
 
-            foreach (AutomationElement tab in tabs)
+            while (queue.Count > 0 && visited < MaxVisitedNodes)
             {
-                string? name;
+                (AutomationElement current, int depth) = queue.Dequeue();
+                visited++;
+
+                ControlType? controlType;
                 try
                 {
-                    name = tab.Current.Name;
+                    controlType = current.Current.ControlType;
                 }
                 catch
                 {
                     continue;
                 }
 
-                if (!predicate(name))
+                // Never descend into web page Document subtrees or status/menu bars
+                // (keep ToolBar traversable because Firefox hosts its TabStrip inside a ToolBar).
+                if (controlType == ControlType.Document ||
+                    controlType == ControlType.StatusBar ||
+                    controlType == ControlType.Menu ||
+                    controlType == ControlType.MenuBar)
                 {
                     continue;
                 }
 
-                ActivateWindow(hwnd);
-                try
+                if (controlType == ControlType.TabItem)
                 {
-                    if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) &&
-                        selObj is SelectionItemPattern selPattern)
+                    string? name;
+                    try
                     {
-                        selPattern.Select();
-                        return true;
+                        name = current.Current.Name;
+                    }
+                    catch
+                    {
+                        continue;
                     }
 
-                    if (tab.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) &&
-                        invObj is InvokePattern invPattern)
+                    if (predicate(name))
                     {
-                        invPattern.Invoke();
-                        return true;
+                        ActivateWindow(hwnd);
+                        try
+                        {
+                            if (current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) &&
+                                selObj is SelectionItemPattern selPattern)
+                            {
+                                selPattern.Select();
+                                return true;
+                            }
+
+                            if (current.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) &&
+                                invObj is InvokePattern invPattern)
+                            {
+                                invPattern.Invoke();
+                                return true;
+                            }
+                        }
+                        catch
+                        {
+                            // Selection/invoke failed on this node; continue scanning remaining tabs.
+                        }
                     }
+
+                    // TabItem children are title text / close button; skip descending into them.
+                    continue;
+                }
+
+                if (depth >= MaxDepth)
+                {
+                    continue;
+                }
+
+                AutomationElement? child;
+                try
+                {
+                    child = walker.GetFirstChild(current);
                 }
                 catch
                 {
-                    return true;
+                    continue;
                 }
 
-                return true;
+                while (child is not null && visited + queue.Count < MaxVisitedNodes)
+                {
+                    queue.Enqueue((child, depth + 1));
+                    try
+                    {
+                        child = walker.GetNextSibling(child);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
             }
         }
         catch
         {
-            // Browser UIA tree unavailable.
+            // Browser UIA tree unavailable or process exiting.
         }
 
         return false;
@@ -356,70 +438,8 @@ public static class BrowserTabActivator
         };
     }
 
-    private static bool TrySelectMatchingUiaTab(IntPtr hwnd, VoiceCommPlatform platform, string? knownTabTitle)
-    {
-        try
-        {
-            AutomationElement root = AutomationElement.FromHandle(hwnd);
-            if (root is null)
-            {
-                return false;
-            }
-
-            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
-            AutomationElementCollection tabs = root.FindAll(TreeScope.Descendants, tabCond);
-
-            foreach (AutomationElement tab in tabs)
-            {
-                string? name = null;
-                try
-                {
-                    name = tab.Current.Name;
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (!MatchesPlatformTab(name, platform, knownTabTitle))
-                {
-                    continue;
-                }
-
-                ActivateWindow(hwnd);
-
-                try
-                {
-                    if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? selObj) &&
-                        selObj is SelectionItemPattern selPattern)
-                    {
-                        selPattern.Select();
-                        return true;
-                    }
-
-                    if (tab.TryGetCurrentPattern(InvokePattern.Pattern, out object? invObj) &&
-                        invObj is InvokePattern invPattern)
-                    {
-                        invPattern.Invoke();
-                        return true;
-                    }
-                }
-                catch
-                {
-                    // Even if SelectionItem/Invoke threw while window was restoring, bringing window up helps.
-                    return true;
-                }
-
-                return true;
-            }
-        }
-        catch
-        {
-            // Browser UIA tree unavailable or process exiting.
-        }
-
-        return false;
-    }
+    private static bool TrySelectMatchingUiaTab(IntPtr hwnd, VoiceCommPlatform platform, string? knownTabTitle) =>
+        TrySelectMatchingUiaTabCore(hwnd, name => MatchesPlatformTab(name, platform, knownTabTitle));
 
     private sealed record BrowserWindowInfo(IntPtr Hwnd, string ProcessName, string Title, bool IsPreferred);
 
@@ -490,18 +510,8 @@ public static class BrowserTabActivator
             .ToList();
     }
 
-    private static bool IsSupportedBrowserProcess(string processName)
-    {
-        foreach (string known in SupportedBrowserProcessNames)
-        {
-            if (string.Equals(processName, known, StringComparison.OrdinalIgnoreCase) ||
-                processName.StartsWith(known, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    private static bool IsSupportedBrowserProcess(string processName) =>
+        SupportedBrowserProcessNames.Contains(processName);
 
     private static void ActivateWindow(IntPtr hwnd)
     {

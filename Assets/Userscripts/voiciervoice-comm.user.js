@@ -77,9 +77,11 @@
             return;
         }
 
+        let sock;
         try {
-            ws = new NativeWebSocket(WS_ENDPOINT);
-            ws.binaryType = 'arraybuffer';
+            sock = new NativeWebSocket(WS_ENDPOINT);
+            sock.binaryType = 'arraybuffer';
+            ws = sock;
         } catch (_) {
             wsOpen = false;
             syncAllMediaElementsMuteState();
@@ -87,7 +89,8 @@
             return;
         }
 
-        ws.addEventListener('open', () => {
+        sock.addEventListener('open', () => {
+            if (ws !== sock) return;
             wsOpen = true;
             bridgePassthroughForced = false;
             reconnectDelayMs = 1000;
@@ -103,8 +106,8 @@
             syncAllMediaElementsMuteState();
         });
 
-        ws.addEventListener('message', (ev) => {
-            if (typeof ev.data !== 'string') return;
+        sock.addEventListener('message', (ev) => {
+            if (ws !== sock || typeof ev.data !== 'string') return;
             try {
                 const msg = JSON.parse(ev.data);
                 if (msg && msg.type === 'passthrough_restore') {
@@ -121,14 +124,16 @@
         });
 
         const handleDisconnect = () => {
+            if (ws !== sock) return;
+            ws = null;
             wsOpen = false;
             bridgePassthroughForced = false;
             syncAllMediaElementsMuteState();
             scheduleReconnect();
         };
 
-        ws.addEventListener('close', handleDisconnect);
-        ws.addEventListener('error', handleDisconnect);
+        sock.addEventListener('close', handleDisconnect);
+        sock.addEventListener('error', handleDisconnect);
     }
 
     // =========================================================================
@@ -140,19 +145,35 @@ class VvPcmExtractorProcessor extends AudioWorkletProcessor {
         super();
         const opts = (options && options.processorOptions) || {};
         this._slot = opts.trackSlot | 0;
+        this._pool = [];
         this._buf = new Float32Array(480);
         this._pos = 0;
         this._energySum = 0;
         this._stopped = false;
+        this._paused = !!opts.paused;
         this.port.onmessage = (e) => {
-            if (e.data && e.data.cmd === 'stop') {
+            const d = e && e.data;
+            if (!d) return;
+            if (d.cmd === 'stop') {
                 this._stopped = true;
+                this._pool.length = 0;
+            } else if (d.cmd === 'pause') {
+                this._paused = true;
+                this._pos = 0;
+                this._energySum = 0;
+            } else if (d.cmd === 'resume') {
+                this._paused = false;
+            } else if (d.cmd === 'recycle' && d.buffer instanceof ArrayBuffer && d.buffer.byteLength === 480 * 4) {
+                if (this._pool.length < 8) {
+                    this._pool.push(new Float32Array(d.buffer));
+                }
             }
         };
     }
 
     process(inputs) {
         if (this._stopped) return false;
+        if (this._paused) return true;
         const input = inputs[0];
         if (!input || input.length === 0) return true;
         const ch0 = input[0];
@@ -168,7 +189,7 @@ class VvPcmExtractorProcessor extends AudioWorkletProcessor {
             if (this._pos >= this._buf.length) {
                 const out = this._buf;
                 const rms = Math.sqrt(this._energySum / out.length);
-                this._buf = new Float32Array(480);
+                this._buf = this._pool.length > 0 ? this._pool.pop() : new Float32Array(480);
                 this._pos = 0;
                 this._energySum = 0;
                 this.port.postMessage({ slot: this._slot, sr: sampleRate, rms: rms, samples: out.buffer }, [out.buffer]);
@@ -226,25 +247,40 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         return workletReadyPromise;
     }
 
+    let audioPacketBuf = new ArrayBuffer(12 + 480 * 4);
+    let audioPacketBytes = new Uint8Array(audioPacketBuf);
+    let audioPacketView = new DataView(audioPacketBuf);
+    let audioPacketF32 = new Float32Array(audioPacketBuf, 12);
+
     function sendAudioFrameBinary(trackSlot, sampleRate, samplesFloat32) {
         if (!isBridgeAudioActive()) return;
         const rec = slotToTrack.get(trackSlot);
         if (!rec || rec.suppressed) return;
-        const packet = new ArrayBuffer(12 + samplesFloat32.byteLength);
-        const view = new DataView(packet);
-        view.setUint8(0, 0x56);
-        view.setUint8(1, 0x56);
-        view.setUint8(2, 0x41);
-        view.setUint8(3, 0x31);
-        view.setUint16(4, trackSlot & 0xFFFF, true);
-        view.setUint16(6, 1, true);
-        view.setUint32(8, sampleRate >>> 0, true);
-        new Float32Array(packet, 12).set(samplesFloat32);
+        if (ws.bufferedAmount >= 512 * 1024) return;
+
+        const neededBytes = 12 + samplesFloat32.byteLength;
+        if (neededBytes > audioPacketBuf.byteLength) {
+            audioPacketBuf = new ArrayBuffer(neededBytes);
+            audioPacketBytes = new Uint8Array(audioPacketBuf);
+            audioPacketView = new DataView(audioPacketBuf);
+            audioPacketF32 = new Float32Array(audioPacketBuf, 12);
+        }
+
+        audioPacketView.setUint8(0, 0x56);
+        audioPacketView.setUint8(1, 0x56);
+        audioPacketView.setUint8(2, 0x41);
+        audioPacketView.setUint8(3, 0x31);
+        audioPacketView.setUint16(4, trackSlot & 0xFFFF, true);
+        audioPacketView.setUint16(6, 1, true);
+        audioPacketView.setUint32(8, sampleRate >>> 0, true);
+        if (samplesFloat32.length === audioPacketF32.length) {
+            audioPacketF32.set(samplesFloat32);
+        } else {
+            new Float32Array(audioPacketBuf, 12, samplesFloat32.length).set(samplesFloat32);
+        }
 
         try {
-            if (ws.bufferedAmount < 512 * 1024) {
-                ws.send(packet);
-            }
+            ws.send(audioPacketBytes.subarray(0, neededBytes));
         } catch (_) {
             // Drop frame under backpressure.
         }
@@ -263,12 +299,22 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     const sdpMidToSsrc = new Map();        // SDP a=mid -> primary audio ssrc
     const sdpTrackIdToSsrc = new Map();    // SDP msid trackId -> audio ssrc
     const rtcTrackToUid = new Map();       // mediaStreamTrack.id -> SDK userId/uid string
+
+    function setBoundedMap(map, key, value, maxSize = 512) {
+        map.set(key, value);
+        while (map.size > maxSize) {
+            const firstKey = map.keys().next().value;
+            if (firstKey === undefined) break;
+            map.delete(firstKey);
+        }
+    }
     const discordSsrcToUid = new Map();    // audio ssrc string -> Discord user_id snowflake
     const discordUidSpeaking = new Map();  // Discord user_id snowflake -> boolean
     const discordVoiceChannelUids = new Set(); // Discord user_id snowflakes in current voice room
     let discordSelfUid = '';
     let discordVoiceGatewayHits = 0;
     let activeDiscordVoiceWs = null;
+    const activeDiscordVoiceSockets = new Map(); // WebSocket -> { ssrcs: Set<string>, uids: Set<string> }
     const trackedTrtcClients = new Set();
     let activeSdkSessionCount = 0;
     const activeSdkRemoteTrackIds = new Set();
@@ -297,6 +343,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
     function resolveDiscordUidForTrack(rec) {
         if (PLATFORM !== 'discord' || !rec) return '';
+        const existingUid = rtcTrackToUid.get(rec.trackId);
+        if (existingUid) return existingUid;
         let uid = extractDiscordSnowflakeFromToken(rec.streamId);
         if (!uid && rec.mid !== undefined && rec.mid !== null) {
             const midKey = String(rec.mid);
@@ -382,6 +430,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
     function resolveKookUidForTrack(rec) {
         if (PLATFORM !== 'kook' || !rec) return '';
+        const existingUid = rtcTrackToUid.get(rec.trackId);
+        if (existingUid) return existingUid;
         let uid = kookConsumerIdToUid.get(rec.trackId) || kookConsumerIdToUid.get(rec.streamId) || '';
         if (!uid && rec.mid !== undefined && rec.mid !== null && rec.mid !== '') {
             const midKey = String(rec.mid);
@@ -449,6 +499,13 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 const client = origCreate(...args);
                 if (client && typeof client === 'object') {
                     trackedTrtcClients.add(client);
+                    if (typeof client.destroy === 'function') {
+                        const origDestroy = client.destroy;
+                        client.destroy = function (...dArgs) {
+                            trackedTrtcClients.delete(client);
+                            return origDestroy.apply(this, dArgs);
+                        };
+                    }
                 }
                 return client;
             };
@@ -718,17 +775,76 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         syncKookTrackUidMappings();
     }
 
-    function cleanupTrack(trackId) {
+    function shouldPauseTrackWorklet(rec) {
+        if (!rec) return true;
+        if (!isBridgeAudioActive()) return true;
+        if (rec.suppressed) {
+            if (activeSdkRemoteTrackIds.size > 0 && !activeSdkRemoteTrackIds.has(rec.trackId)) {
+                return true;
+            }
+            if (rec.track && rec.track.muted) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function syncWorkletPauseState(rec) {
+        if (!rec || !rec.workletNode) return;
+        const shouldPause = shouldPauseTrackWorklet(rec);
+        if (shouldPause) {
+            rec.rms = 0;
+        }
+        if (rec.workletPaused !== shouldPause) {
+            rec.workletPaused = shouldPause;
+            try {
+                rec.workletNode.port.postMessage({ cmd: shouldPause ? 'pause' : 'resume' });
+            } catch (_) {}
+        }
+    }
+
+    function syncAllWorkletPauseStates() {
+        for (const rec of capturedTracks.values()) {
+            syncWorkletPauseState(rec);
+        }
+    }
+
+    function allocateTrackSlot() {
+        for (let tries = 0; tries < 65000; tries++) {
+            const slot = nextTrackSlot++;
+            if (nextTrackSlot > 65000) nextTrackSlot = 1;
+            if (!slotToTrack.has(slot)) {
+                return slot;
+            }
+        }
+        return nextTrackSlot;
+    }
+
+    function cleanupTrack(trackId, skipStatePush = false) {
         const rec = capturedTracks.get(trackId);
         if (!rec) return;
         capturedTracks.delete(trackId);
         slotToTrack.delete(rec.slot);
         trackParticipantMap.delete(trackId);
+        confirmedTrackParticipants.delete(trackId);
         rtcTrackToUid.delete(trackId);
         try {
+            if (rec.track) {
+                if (rec.onEnded) rec.track.removeEventListener('ended', rec.onEnded);
+                if (rec.onMute) rec.track.removeEventListener('mute', rec.onMute);
+                if (rec.onUnmute) rec.track.removeEventListener('unmute', rec.onUnmute);
+            }
+        } catch (_) {}
+        try {
             if (rec.workletNode) {
-                rec.workletNode.port.postMessage({ cmd: 'stop' });
+                const port = rec.workletNode.port;
+                port.onmessage = null;
+                try { port.postMessage({ cmd: 'stop' }); } catch (_) {}
                 rec.workletNode.disconnect();
+                // Defer port.close() briefly so the AudioWorklet thread drains the stop command before unbinding.
+                window.setTimeout(() => {
+                    try { port.close(); } catch (_) {}
+                }, 50);
             }
             if (rec.scriptNode) {
                 rec.scriptNode.onaudioprocess = null;
@@ -738,7 +854,9 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 rec.sourceNode.disconnect();
             }
         } catch (_) {}
-        pushDomState(true);
+        if (!skipStatePush) {
+            pushDomState(true);
+        }
     }
 
     function attachRemoteAudioTrack(track, stream, skipStatePush = false, transceiver = null) {
@@ -770,8 +888,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             return;
         }
 
-        const slot = nextTrackSlot++;
-        if (nextTrackSlot > 65000) nextTrackSlot = 1;
+        const slot = allocateTrackSlot();
 
         const record = {
             slot: slot,
@@ -782,11 +899,16 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             track: track,
             sampleRate: 48000,
             rms: 0,
+            createdAt: Date.now(),
             lastActiveAt: 0,
             suppressed: false,
+            workletPaused: false,
             sourceNode: null,
             workletNode: null,
-            scriptNode: null
+            scriptNode: null,
+            onEnded: null,
+            onMute: null,
+            onUnmute: null
         };
 
         capturedTracks.set(track.id, record);
@@ -797,9 +919,18 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             resolveKookUidForTrack(record);
         }
 
-        track.addEventListener('ended', () => cleanupTrack(track.id), { once: true });
-        track.addEventListener('mute', () => pushDomState(false));
-        track.addEventListener('unmute', () => pushDomState(false));
+        record.onEnded = () => cleanupTrack(track.id);
+        record.onMute = () => {
+            syncWorkletPauseState(record);
+            pushDomState(false);
+        };
+        record.onUnmute = () => {
+            syncWorkletPauseState(record);
+            pushDomState(false);
+        };
+        track.addEventListener('ended', record.onEnded, { once: true });
+        track.addEventListener('mute', record.onMute);
+        track.addEventListener('unmute', record.onUnmute);
 
         const ctx = getOrCreateAudioContext();
         if (ctx) {
@@ -810,16 +941,18 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 record.sourceNode = source;
 
                 ensureWorkletLoaded(ctx).then((ok) => {
-                    if (!capturedTracks.has(track.id)) return;
+                    if (capturedTracks.get(track.id) !== record) return;
                     if (ok && typeof AudioWorkletNode !== 'undefined') {
                         try {
+                            const startPaused = shouldPauseTrackWorklet(record);
                             const node = new AudioWorkletNode(ctx, 'vv-pcm-extractor', {
                                 numberOfInputs: 1,
                                 numberOfOutputs: 1,
                                 channelCount: 1,
                                 channelCountMode: 'explicit',
-                                processorOptions: { trackSlot: slot }
+                                processorOptions: { trackSlot: slot, paused: startPaused }
                             });
+                            record.workletPaused = startPaused;
                             node.port.onmessage = (ev) => {
                                 const d = ev.data;
                                 if (!d || !d.samples) return;
@@ -828,11 +961,17 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                                 if (record.rms > 0.008) {
                                     record.lastActiveAt = Date.now();
                                 }
-                                sendAudioFrameBinary(slot, record.sampleRate, new Float32Array(d.samples));
+                                if (isBridgeAudioActive() && !record.suppressed) {
+                                    sendAudioFrameBinary(slot, record.sampleRate, new Float32Array(d.samples));
+                                }
+                                try {
+                                    node.port.postMessage({ cmd: 'recycle', buffer: d.samples }, [d.samples]);
+                                } catch (_) {}
                             };
                             source.connect(node);
                             if (silentSinkGain) node.connect(silentSinkGain);
                             record.workletNode = node;
+                            syncWorkletPauseState(record);
                             return;
                         } catch (_) {
                             // Fall through to ScriptProcessorNode fallback.
@@ -852,7 +991,9 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                                 record.lastActiveAt = Date.now();
                             }
                             record.sampleRate = ctx.sampleRate || 48000;
-                            sendAudioFrameBinary(slot, record.sampleRate, new Float32Array(inputBuf));
+                            if (isBridgeAudioActive() && !record.suppressed) {
+                                sendAudioFrameBinary(slot, record.sampleRate, inputBuf);
+                            }
                         };
                         source.connect(sp);
                         if (silentSinkGain) sp.connect(silentSinkGain);
@@ -888,14 +1029,14 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 currentMsid = line.slice(7).trim();
                 const parts = currentMsid.split(/\s+/);
                 if (parts.length >= 2) {
-                    sdpTrackHints.set(parts[1], parts[0]);
+                    setBoundedMap(sdpTrackHints, parts[1], parts[0]);
                 }
                 if (currentMediaKind === 'audio' && currentMid && parts[0]) {
-                    sdpMidToStreamId.set(currentMid, parts[0]);
+                    setBoundedMap(sdpMidToStreamId, currentMid, parts[0]);
                     if (PLATFORM === 'discord') {
                         const sfUid = extractDiscordSnowflakeFromToken(parts[0]);
                         const ssrc = extractDiscordSsrcFromToken(parts[0]);
-                        if (ssrc) sdpMidToSsrc.set(currentMid, ssrc);
+                        if (ssrc) setBoundedMap(sdpMidToSsrc, currentMid, ssrc);
                         if (sfUid && ssrc && (!discordSelfUid || sfUid !== discordSelfUid)) {
                             discordSsrcToUid.set(ssrc, sfUid);
                         }
@@ -904,12 +1045,12 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             } else if (line.startsWith('a=ssrc:') && line.includes('msid:')) {
                 const m = line.match(/msid:([^\s]+)\s+([^\s]+)/);
                 if (m) {
-                    sdpTrackHints.set(m[2], m[1]);
+                    setBoundedMap(sdpTrackHints, m[2], m[1]);
                 }
                 const ssrcMatch = line.match(/^a=ssrc:(\d+)\s+/);
                 if (ssrcMatch && currentMediaKind === 'audio') {
-                    if (currentMid) sdpMidToSsrc.set(currentMid, ssrcMatch[1]);
-                    if (m && m[2]) sdpTrackIdToSsrc.set(m[2], ssrcMatch[1]);
+                    if (currentMid) setBoundedMap(sdpMidToSsrc, currentMid, ssrcMatch[1]);
+                    if (m && m[2]) setBoundedMap(sdpTrackIdToSsrc, m[2], ssrcMatch[1]);
                     if (PLATFORM === 'discord' && m) {
                         const sfUid = extractDiscordSnowflakeFromToken(m[1]);
                         if (sfUid && (!discordSelfUid || sfUid !== discordSelfUid)) {
@@ -922,15 +1063,15 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 if (m && currentMsid) {
                     const parts = currentMsid.split(/\s+/);
                     if (parts[1]) {
-                        sdpTrackHints.set(parts[1] + ':cname', m[1]);
+                        setBoundedMap(sdpTrackHints, parts[1] + ':cname', m[1]);
                     }
                 }
                 const ssrcMatch = line.match(/^a=ssrc:(\d+)\s+/);
                 if (ssrcMatch && currentMediaKind === 'audio') {
-                    if (currentMid) sdpMidToSsrc.set(currentMid, ssrcMatch[1]);
+                    if (currentMid) setBoundedMap(sdpMidToSsrc, currentMid, ssrcMatch[1]);
                     if (currentMsid) {
                         const parts = currentMsid.split(/\s+/);
-                        if (parts[1]) sdpTrackIdToSsrc.set(parts[1], ssrcMatch[1]);
+                        if (parts[1]) setBoundedMap(sdpTrackIdToSsrc, parts[1], ssrcMatch[1]);
                     }
                     if (PLATFORM === 'discord' && m) {
                         const sfUid = extractDiscordSnowflakeFromToken(m[1]);
@@ -953,14 +1094,14 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     if (!track || track.kind !== 'audio') continue;
                     if (isKookProbeTrack(track, null, tr)) {
                         if (capturedTracks.has(track.id)) {
-                            cleanupTrack(track.id);
+                            cleanupTrack(track.id, true);
                         }
                         continue;
                     }
                     if (isTransceiverReceivingAudio(tr) && !isLocalSenderTrack(track.id)) {
                         attachRemoteAudioTrack(track, null, true, tr);
                     } else if (capturedTracks.has(track.id)) {
-                        cleanupTrack(track.id);
+                        cleanupTrack(track.id, true);
                     }
                 }
                 return;
@@ -981,7 +1122,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         try {
             if (typeof pc.getReceivers === 'function') {
                 for (const r of pc.getReceivers()) {
-                    if (r && r.track) cleanupTrack(r.track.id);
+                    if (r && r.track) cleanupTrack(r.track.id, true);
                 }
             }
         } catch (_) {}
@@ -989,7 +1130,14 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     }
 
     function ensurePeerConnectionHooked(pc) {
-        if (!pc || hookedPeerConnections.has(pc)) return;
+        if (!pc) return;
+        if (hookedPeerConnections.has(pc)) {
+            if (pc.connectionState !== 'closed' && pc.connectionState !== 'failed' &&
+                pc.iceConnectionState !== 'closed' && pc.iceConnectionState !== 'failed') {
+                peerConnections.add(pc);
+            }
+            return;
+        }
         hookedPeerConnections.add(pc);
         peerConnections.add(pc);
 
@@ -1006,9 +1154,12 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             });
 
             const onConnChange = () => {
-                if (pc.connectionState === 'closed' || pc.connectionState === 'failed' || pc.iceConnectionState === 'closed') {
+                if (pc.connectionState === 'closed' || pc.connectionState === 'failed' || pc.iceConnectionState === 'closed' || pc.iceConnectionState === 'failed') {
                     removePeerConnection(pc);
                 } else {
+                    if (!peerConnections.has(pc)) {
+                        peerConnections.add(pc);
+                    }
                     scanPeerConnectionReceivers(pc);
                     pushDomState(false);
                 }
@@ -1024,7 +1175,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         for (const pc of Array.from(peerConnections)) {
             const cs = pc.connectionState;
             const ics = pc.iceConnectionState;
-            if (cs === 'closed' || cs === 'failed' || ics === 'closed') {
+            if (cs === 'closed' || cs === 'failed' || ics === 'closed' || ics === 'failed') {
                 removePeerConnection(pc);
                 continue;
             }
@@ -1122,6 +1273,19 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     const managedMediaState = new WeakMap();
     const trackedAudioElements = new Set();
     const managedWebAudioGains = new Set(); // { gainNode, stream }
+    let mediaSyncTimer = null;
+
+    function allAudioTracksEnded(stream) {
+        if (!stream || typeof stream.getAudioTracks !== 'function') return true;
+        const tracks = stream.getAudioTracks();
+        if (!tracks || tracks.length === 0) return true;
+        for (let i = 0; i < tracks.length; i++) {
+            if (tracks[i] && tracks[i].readyState !== 'ended') {
+                return false;
+            }
+        }
+        return true;
+    }
 
     function isRemoteAudioStream(stream) {
         if (!stream || typeof stream.getAudioTracks !== 'function') return false;
@@ -1182,7 +1346,10 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     function syncManagedWebAudioGains() {
         const active = isBridgeAudioActive();
         for (const entry of Array.from(managedWebAudioGains)) {
-            if (!entry || !entry.gainNode) {
+            if (!entry ||
+                !entry.gainNode ||
+                (entry.gainNode.context && entry.gainNode.context.state === 'closed') ||
+                allAudioTracksEnded(entry.stream)) {
                 managedWebAudioGains.delete(entry);
                 continue;
             }
@@ -1196,21 +1363,38 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         }
     }
 
-    function syncAllMediaElementsMuteState() {
+    function syncAudioElementsMuteState() {
+        const seen = new Set();
         for (const el of Array.from(trackedAudioElements)) {
-            if (!el.isConnected && !el.srcObject) {
+            if (!el.isConnected && (!el.srcObject || allAudioTracksEnded(el.srcObject))) {
                 trackedAudioElements.delete(el);
                 continue;
             }
+            seen.add(el);
             applyMuteToElement(el);
         }
         if (document) {
             const audios = document.querySelectorAll('audio');
             for (const el of audios) {
-                applyMuteToElement(el);
+                if (!seen.has(el)) {
+                    applyMuteToElement(el);
+                }
             }
         }
+    }
+
+    function syncAllMediaElementsMuteState() {
+        syncAudioElementsMuteState();
         syncManagedWebAudioGains();
+        syncAllWorkletPauseStates();
+    }
+
+    function scheduleMediaElementMuteSync() {
+        if (mediaSyncTimer !== null) return;
+        mediaSyncTimer = window.setTimeout(() => {
+            mediaSyncTimer = null;
+            syncAudioElementsMuteState();
+        }, 150);
     }
 
     // Hook AudioContext.createMediaStreamSource (used by TRTC / Agora Web Audio playback)
@@ -1227,17 +1411,31 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 try {
                     const muteGain = this.createGain();
                     muteGain.gain.value = isBridgeAudioActive() ? 0.0 : 1.0;
-                    origCreateSource; // keep reference
                     const origConnect = srcNode.connect.bind(srcNode);
                     const origDisconnect = srcNode.disconnect ? srcNode.disconnect.bind(srcNode) : null;
                     origConnect(muteGain);
-                    managedWebAudioGains.add({ gainNode: muteGain, stream: stream });
+                    let connectedToGain = true;
+                    const gainEntry = { gainNode: muteGain, stream: stream };
+                    managedWebAudioGains.add(gainEntry);
 
                     srcNode.connect = function (dest, ...rest) {
+                        if (!connectedToGain) {
+                            try {
+                                origConnect(muteGain);
+                                connectedToGain = true;
+                                managedWebAudioGains.add(gainEntry);
+                                muteGain.gain.value = isBridgeAudioActive() ? 0.0 : 1.0;
+                            } catch (_) {}
+                        }
                         return muteGain.connect(dest, ...rest);
                     };
                     if (origDisconnect) {
                         srcNode.disconnect = function (...args) {
+                            if (args.length === 0) {
+                                connectedToGain = false;
+                                managedWebAudioGains.delete(gainEntry);
+                                try { origDisconnect(); } catch (_) {}
+                            }
                             try { muteGain.disconnect(...args); } catch (_) {}
                         };
                     }
@@ -1279,8 +1477,24 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         };
     }
 
-    const domObserver = new MutationObserver(() => {
-        syncAllMediaElementsMuteState();
+    function mutationContainsAudio(mutations) {
+        for (let i = 0; i < mutations.length; i++) {
+            const added = mutations[i].addedNodes;
+            if (!added || added.length === 0) continue;
+            for (let j = 0; j < added.length; j++) {
+                const n = added[j];
+                if (!n || n.nodeType !== 1) continue;
+                if (n.nodeName === 'AUDIO') return true;
+                if (n.childElementCount > 0 && n.querySelector && n.querySelector('audio')) return true;
+            }
+        }
+        return false;
+    }
+
+    const domObserver = new MutationObserver((mutations) => {
+        if (mutationContainsAudio(mutations)) {
+            scheduleMediaElementMuteSync();
+        }
     });
 
     function startDomObserver() {
@@ -1307,6 +1521,9 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
     function linkUserAliases(ids) {
         if (!ids || ids.length < 2) return;
+        const firstSet = userIdAliases.get(ids[0]);
+        if (firstSet && ids.every((id) => firstSet.has(id))) return;
+
         const merged = new Set();
         for (const id of ids) {
             merged.add(id);
@@ -1321,9 +1538,10 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         for (const id of merged) {
             userIdAliases.set(id, merged);
         }
-        if (userIdAliases.size > 3000) {
+        while (userIdAliases.size > 3000) {
             const firstKey = userIdAliases.keys().next().value;
-            if (firstKey !== undefined) userIdAliases.delete(firstKey);
+            if (firstKey === undefined) break;
+            userIdAliases.delete(firstKey);
         }
     }
 
@@ -1396,15 +1614,23 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
 
         const hasContainerKeys = ('roomId' in obj || 'areaName' in obj || 'roomName' in obj || 'channelName' in obj || 'guild_id' in obj);
-        const hasSpecificUserKeys = ('uid' in obj || 'user_id' in obj || 'global_name' in obj || 'cid' in obj || 'userAccount' in obj || 'userCommonId' in obj || 'commonId' in obj || 'person' in obj || 'personRole' in obj || 'personType' in obj || 'rtcUid' in obj || 'nickname' in obj || 'username' in obj || 'peerId' in obj || 'displayName' in obj);
+        const hasSpecificUserKeys = ('uid' in obj || 'user_id' in obj || 'global_name' in obj || 'cid' in obj || 'userAccount' in obj || 'userCommonId' in obj || 'commonId' in obj || 'person' in obj || 'personRole' in obj || 'personType' in obj || 'rtcUid' in obj || 'nickname' in obj || 'nickName' in obj || 'nick' in obj || 'username' in obj || 'userName' in obj || 'peerId' in obj || 'displayName' in obj || 'personName' in obj || 'remarkName' in obj || 'discriminator' in obj);
+        const hasAvatarKeys = ('avatar' in obj || 'avatarUrl' in obj || 'headUrl' in obj || 'headImg' in obj || 'headImage' in obj || 'portrait' in obj || 'faceUrl' in obj || 'avatarURL' in obj);
+        if (!hasSpecificUserKeys && !hasAvatarKeys) return;
         if (hasContainerKeys && !hasSpecificUserKeys) return;
 
-        const rawIdFields = [
-            obj.userCommonId, obj.commonId, obj.rtcUid, obj.uid, obj.user_id,
-            obj.userId, obj.peerId, obj.person, obj.personId, obj.memberId, obj.pid, obj.id,
-            obj.cid, obj.userAccount, obj.uniqueId
-        ];
-        if (typeof parentKey === 'string' && (isNumericId(parentKey) || isHexUid(parentKey) || isDiscordSnowflake(parentKey))) {
+        const rawIdFields = hasContainerKeys
+            ? [
+                obj.userCommonId, obj.commonId, obj.rtcUid, obj.uid, obj.user_id,
+                obj.userId, obj.peerId, obj.person, obj.personId, obj.memberId,
+                obj.userAccount, obj.uniqueId
+            ]
+            : [
+                obj.userCommonId, obj.commonId, obj.rtcUid, obj.uid, obj.user_id,
+                obj.userId, obj.peerId, obj.person, obj.personId, obj.memberId, obj.pid, obj.id,
+                obj.cid, obj.userAccount, obj.uniqueId
+            ];
+        if (!hasContainerKeys && typeof parentKey === 'string' && (isNumericId(parentKey) || isHexUid(parentKey) || isDiscordSnowflake(parentKey))) {
             rawIdFields.push(parentKey);
         }
 
@@ -1446,24 +1672,28 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         }
     }
 
-    function walkJsonForUsers(node, depth, parentKey) {
+    function walkJsonForUsers(node, depth, parentKey, budget) {
         if (!node || typeof node !== 'object' || depth > 10) return;
+        if (!budget) budget = { left: 1500 };
+        if (budget.left <= 0) return;
+        budget.left--;
+
         if (Array.isArray(node)) {
             const limit = Math.min(node.length, 300);
-            for (let i = 0; i < limit; i++) {
-                walkJsonForUsers(node[i], depth + 1, '');
+            for (let i = 0; i < limit && budget.left > 0; i++) {
+                walkJsonForUsers(node[i], depth + 1, '', budget);
             }
             return;
         }
         recordNetworkUserCandidate(node, parentKey);
         const keys = Object.keys(node);
         const keyLimit = Math.min(keys.length, 400);
-        for (let i = 0; i < keyLimit; i++) {
+        for (let i = 0; i < keyLimit && budget.left > 0; i++) {
             const k = keys[i];
             const val = node[k];
             if (typeof val === 'string') {
                 if (depth < 8 && val.length >= 2 && val.length <= 768 * 1024 && (val[0] === '{' || val[0] === '[')) {
-                    ingestJsonTextSafe(val, depth + 1);
+                    ingestJsonTextSafe(val, depth + 1, budget);
                 } else if ((isNumericId(k) && isHexUid(val)) || (isHexUid(k) && isNumericId(val))) {
                     linkUserAliases([...expandIdVariants(k), ...expandIdVariants(val)]);
                 } else if (isHexUid(k) && !isHexUid(val) && !isNumericId(val)) {
@@ -1473,17 +1703,17 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     }
                 }
             } else if (val && typeof val === 'object') {
-                walkJsonForUsers(val, depth + 1, k);
+                walkJsonForUsers(val, depth + 1, k, budget);
             }
         }
     }
 
-    function ingestJsonTextSafe(text, depth = 0) {
+    function ingestJsonTextSafe(text, depth = 0, budget = null) {
         if (depth > 8 || typeof text !== 'string' || text.length < 2 || text.length > 768 * 1024) return;
         const t = text.trim();
         if (!(t.startsWith('{') || t.startsWith('['))) return;
         try {
-            walkJsonForUsers(JSON.parse(t), depth, '');
+            walkJsonForUsers(JSON.parse(t), depth, '', budget);
         } catch (_) {}
     }
 
@@ -1493,6 +1723,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     const oopzChannelMembers = new Map(); // channelId string -> Set<uid string>
     let fetchApiHits = 0;
     let fetchJsonHits = 0;
+    let quickPushTimer = null;
 
     function normalizeOopzChannelId(ch) {
         if (typeof ch !== 'string' && typeof ch !== 'number') return '';
@@ -1503,9 +1734,12 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     }
 
     function scheduleQuickStatePush() {
-        if (!capturedTracks || capturedTracks.size === 0) return;
+        if (!capturedTracks || capturedTracks.size === 0 || quickPushTimer !== null) return;
         try {
-            window.setTimeout(() => pushDomState(false), 20);
+            quickPushTimer = window.setTimeout(() => {
+                quickPushTimer = null;
+                pushDomState(false);
+            }, 50);
         } catch (_) {}
     }
 
@@ -1726,25 +1960,57 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                                 const origRead = reader.read.bind(reader);
                                 const chunks = [];
                                 let totalBytes = 0;
-                                reader.read = function () {
-                                    return origRead().then((res) => {
+                                let checkedHeader = false;
+                                let abortedTap = false;
+                                reader.read = function (...readArgs) {
+                                    return origRead(...readArgs).then((res) => {
                                         try {
-                                            if (res && res.value && totalBytes < 1024 * 1024) {
-                                                const copy = res.value instanceof Uint8Array
-                                                    ? res.value.slice()
-                                                    : new Uint8Array(res.value);
-                                                chunks.push(copy);
-                                                totalBytes += copy.byteLength;
-                                            }
-                                            if (res && res.done && !tapped && totalBytes > 0) {
-                                                tapped = true;
-                                                const merged = new Uint8Array(totalBytes);
-                                                let offset = 0;
-                                                for (const c of chunks) {
-                                                    merged.set(c, offset);
-                                                    offset += c.byteLength;
+                                            if (abortedTap) return res;
+                                            if (res && res.value && res.value.byteLength > 0) {
+                                                const bytes = res.value instanceof Uint8Array
+                                                    ? res.value
+                                                    : (ArrayBuffer.isView(res.value)
+                                                        ? new Uint8Array(res.value.buffer, res.value.byteOffset, res.value.byteLength)
+                                                        : new Uint8Array(res.value));
+                                                if (!checkedHeader) {
+                                                    let i = 0;
+                                                    while (i < bytes.length && i < 32) {
+                                                        const b = bytes[i];
+                                                        if (b === 0x20 || b === 0x09 || b === 0x0A || b === 0x0D) {
+                                                            i++;
+                                                            continue;
+                                                        }
+                                                        break;
+                                                    }
+                                                    if (i < bytes.length) {
+                                                        checkedHeader = true;
+                                                        if (bytes[i] !== 0x7B && bytes[i] !== 0x5B) {
+                                                            abortedTap = true;
+                                                            chunks.length = 0;
+                                                            return res;
+                                                        }
+                                                    }
                                                 }
-                                                ingestApiResponseBuffer(finalUrl, merged.buffer);
+                                                if (totalBytes + bytes.byteLength > 1024 * 1024) {
+                                                    abortedTap = true;
+                                                    chunks.length = 0;
+                                                    return res;
+                                                }
+                                                chunks.push(bytes.slice());
+                                                totalBytes += bytes.byteLength;
+                                            }
+                                            if (res && res.done) {
+                                                if (!tapped && totalBytes > 0) {
+                                                    tapped = true;
+                                                    const merged = new Uint8Array(totalBytes);
+                                                    let offset = 0;
+                                                    for (const c of chunks) {
+                                                        merged.set(c, offset);
+                                                        offset += c.byteLength;
+                                                    }
+                                                    ingestApiResponseBuffer(finalUrl, merged.buffer);
+                                                }
+                                                chunks.length = 0;
                                             }
                                         } catch (_) {}
                                         return res;
@@ -1878,13 +2144,13 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                             }
                         }
                     } catch (_) {}
-                });
+                }, { once: true });
             } catch (_) {}
             return origSend.apply(this, args);
         };
     }
 
-    function parseDiscordVoiceGatewayFrame(parsed) {
+    function parseDiscordVoiceGatewayFrame(parsed, sockState = null) {
         if (!parsed || typeof parsed !== 'object') return;
         const op = parsed.op;
         const d = parsed.d;
@@ -1897,8 +2163,11 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             discordUidSpeaking.set(uid, speaking);
             if (!discordSelfUid || uid !== discordSelfUid) {
                 discordVoiceChannelUids.add(uid);
+                if (sockState) sockState.uids.add(uid);
                 if (d.ssrc !== undefined && d.ssrc !== null && Number(d.ssrc) > 0) {
-                    discordSsrcToUid.set(String(d.ssrc), uid);
+                    const ssrcStr = String(d.ssrc);
+                    discordSsrcToUid.set(ssrcStr, uid);
+                    if (sockState) sockState.ssrcs.add(ssrcStr);
                 }
                 syncDiscordTrackUidMappings();
             }
@@ -1908,6 +2177,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 const uid = String(rawUid || '');
                 if (isDiscordSnowflake(uid) && (!discordSelfUid || uid !== discordSelfUid)) {
                     discordVoiceChannelUids.add(uid);
+                    if (sockState) sockState.uids.add(uid);
                 }
             }
             scheduleQuickStatePush();
@@ -1915,24 +2185,39 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             const uid = String(d.user_id);
             if (!discordSelfUid || uid !== discordSelfUid) {
                 discordVoiceChannelUids.add(uid);
+                if (sockState) sockState.uids.add(uid);
                 if (d.audio_ssrc !== undefined && d.audio_ssrc !== null && Number(d.audio_ssrc) > 0) {
-                    discordSsrcToUid.set(String(d.audio_ssrc), uid);
+                    const ssrcStr = String(d.audio_ssrc);
+                    discordSsrcToUid.set(ssrcStr, uid);
+                    if (sockState) sockState.ssrcs.add(ssrcStr);
                     syncDiscordTrackUidMappings();
                 }
                 scheduleQuickStatePush();
             }
         } else if (op === 13 && isDiscordSnowflake(String(d.user_id || ''))) {
             const uid = String(d.user_id);
-            discordVoiceChannelUids.delete(uid);
-            discordUidSpeaking.delete(uid);
-            for (const [ssrc, mappedUid] of Array.from(discordSsrcToUid.entries())) {
-                if (mappedUid === uid) discordSsrcToUid.delete(ssrc);
+            if (sockState) sockState.uids.delete(uid);
+            // Only remove uid from voice channel if no other open Discord voice socket still tracks it.
+            let trackedElsewhere = false;
+            for (const [otherSock, otherState] of activeDiscordVoiceSockets.entries()) {
+                if (otherState !== sockState && otherSock.readyState === WebSocket.OPEN && otherState.uids.has(uid)) {
+                    trackedElsewhere = true;
+                    break;
+                }
+            }
+            if (!trackedElsewhere) {
+                discordVoiceChannelUids.delete(uid);
+                discordUidSpeaking.delete(uid);
+                for (const [ssrc, mappedUid] of Array.from(discordSsrcToUid.entries())) {
+                    if (mappedUid === uid) discordSsrcToUid.delete(ssrc);
+                }
             }
             scheduleQuickStatePush();
         } else if ((op === 18 || op === 20) && isDiscordSnowflake(String(d.user_id || ''))) {
             const uid = String(d.user_id);
             if (!discordSelfUid || uid !== discordSelfUid) {
                 discordVoiceChannelUids.add(uid);
+                if (sockState) sockState.uids.add(uid);
             }
         }
     }
@@ -2083,11 +2368,23 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     if (!/^wss?:\/\/(127\.0\.0\.1|localhost):41957\b/i.test(urlStr)) {
                         const isDiscordVoiceWs = PLATFORM === 'discord' && /discord\.media/i.test(urlStr);
                         const isKookVoiceWs = PLATFORM === 'kook' && /(kaiheila\.cn|kookapp\.cn)/i.test(urlStr) && /\/gateway\/v\d+/i.test(urlStr);
+                        let discordSockState = null;
                         if (isDiscordVoiceWs) {
-                            activeDiscordVoiceWs = sock;
-                            discordSsrcToUid.clear();
-                            discordUidSpeaking.clear();
-                            discordVoiceChannelUids.clear();
+                            // Prune only fully CLOSED sockets so CLOSING sockets still clean up via their own close event.
+                            for (const [existingSock] of Array.from(activeDiscordVoiceSockets.entries())) {
+                                if (existingSock.readyState === WebSocket.CLOSED) {
+                                    activeDiscordVoiceSockets.delete(existingSock);
+                                }
+                            }
+                            const hadOtherOpenSocket = activeDiscordVoiceSockets.size > 0;
+                            discordSockState = { ssrcs: new Set(), uids: new Set() };
+                            activeDiscordVoiceSockets.set(sock, discordSockState);
+                            if (!hadOtherOpenSocket) {
+                                activeDiscordVoiceWs = sock;
+                                discordSsrcToUid.clear();
+                                discordUidSpeaking.clear();
+                                discordVoiceChannelUids.clear();
+                            }
                             const origSockSend = sock.send;
                             if (typeof origSockSend === 'function') {
                                 sock.send = function (payload) {
@@ -2103,11 +2400,53 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                                 };
                             }
                             sock.addEventListener('close', () => {
-                                if (activeDiscordVoiceWs === sock) {
+                                const closedState = activeDiscordVoiceSockets.get(sock) || discordSockState;
+                                activeDiscordVoiceSockets.delete(sock);
+                                // Clean up any other fully closed sockets
+                                for (const [otherSock] of Array.from(activeDiscordVoiceSockets.entries())) {
+                                    if (otherSock.readyState === WebSocket.CLOSED) {
+                                        activeDiscordVoiceSockets.delete(otherSock);
+                                    }
+                                }
+                                if (activeDiscordVoiceSockets.size === 0) {
                                     activeDiscordVoiceWs = null;
+                                    discordSsrcToUid.clear();
                                     discordUidSpeaking.clear();
                                     discordVoiceChannelUids.clear();
                                     scheduleQuickStatePush();
+                                } else {
+                                    if (activeDiscordVoiceWs === sock) {
+                                        activeDiscordVoiceWs = activeDiscordVoiceSockets.keys().next().value || null;
+                                    }
+                                    // Remove SSRCs and UIDs belonging exclusively to the closed secondary/stream socket.
+                                    if (closedState) {
+                                        for (const ssrc of closedState.ssrcs) {
+                                            let stillOwned = false;
+                                            for (const otherState of activeDiscordVoiceSockets.values()) {
+                                                if (otherState.ssrcs.has(ssrc)) {
+                                                    stillOwned = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!stillOwned) {
+                                                discordSsrcToUid.delete(ssrc);
+                                            }
+                                        }
+                                        for (const uid of closedState.uids) {
+                                            let stillOwned = false;
+                                            for (const otherState of activeDiscordVoiceSockets.values()) {
+                                                if (otherState.uids.has(uid)) {
+                                                    stillOwned = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!stillOwned) {
+                                                discordVoiceChannelUids.delete(uid);
+                                                discordUidSpeaking.delete(uid);
+                                            }
+                                        }
+                                        scheduleQuickStatePush();
+                                    }
                                 }
                             });
                         }
@@ -2134,20 +2473,36 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                             try {
                                 const d = ev && ev.data;
                                 if (typeof d === 'string') {
-                                    if (isDiscordVoiceWs && d.length < 65536 && d[0] === '{') {
-                                        try {
-                                            parseDiscordVoiceGatewayFrame(JSON.parse(d));
-                                        } catch (_) {}
-                                    } else if (isKookVoiceWs && d.length < 131072 && d[0] === '{') {
-                                        try {
-                                            parseKookVoiceGatewayFrame(JSON.parse(d));
-                                        } catch (_) {}
+                                    if (isDiscordVoiceWs) {
+                                        if (d.length < 65536 && d[0] === '{') {
+                                            try {
+                                                parseDiscordVoiceGatewayFrame(JSON.parse(d), discordSockState);
+                                            } catch (_) {}
+                                        }
+                                        return;
+                                    }
+                                    if (isKookVoiceWs) {
+                                        if (d.length < 131072 && d[0] === '{') {
+                                            try {
+                                                parseKookVoiceGatewayFrame(JSON.parse(d));
+                                            } catch (_) {}
+                                        }
+                                        return;
                                     }
                                     ingestJsonTextSafe(d);
                                 } else if (d instanceof ArrayBuffer) {
                                     ingestArrayBufferJsonSafe(d);
                                 } else if (typeof Blob !== 'undefined' && d instanceof Blob && d.size >= 2 && d.size <= 512 * 1024) {
-                                    d.text().then(ingestJsonTextSafe).catch(() => {});
+                                    d.slice(0, 16).arrayBuffer().then((hdr) => {
+                                        const bytes = new Uint8Array(hdr);
+                                        let i = 0;
+                                        while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0A || bytes[i] === 0x0D)) {
+                                            i++;
+                                        }
+                                        if (i < bytes.length && (bytes[i] === 0x7B || bytes[i] === 0x5B)) {
+                                            return d.text().then(ingestJsonTextSafe);
+                                        }
+                                    }).catch(() => {});
                                 }
                             } catch (_) {}
                         });
@@ -2298,7 +2653,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         } catch (_) {}
     }
 
-    if (typeof Storage !== 'undefined' && Storage.prototype && typeof Storage.prototype.setItem === 'function') {
+    if (PLATFORM === 'oopz' && typeof Storage !== 'undefined' && Storage.prototype && typeof Storage.prototype.setItem === 'function') {
         try {
             const origSetItem = Storage.prototype.setItem;
             Storage.prototype.setItem = function (key, value) {
@@ -2309,7 +2664,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                         value.length >= 2 &&
                         value.length <= 1024 * 1024 &&
                         (value[0] === '{' || value[0] === '[' || value[0] === '"')) {
-                        Promise.resolve().then(() => ingestLocalStorageValue(value)).catch(() => {});
+                        window.setTimeout(() => ingestLocalStorageValue(value), 0);
                     }
                 } catch (_) {}
             };
@@ -2642,11 +2997,15 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     }
 
     function scrapeOopzVoiceState(activePc) {
+        const voicePanel = document.querySelector('[class*="voice"], [class*="room-audio"], [class*="channel-connected"]');
+        if (!activePc && capturedTracks.size === 0 && activeSdkSessionCount === 0 && !voicePanel) {
+            return { inVoiceChannel: false, channelName: '', selfName: '', participants: [] };
+        }
+
         let selfName = '';
         const selfEl = document.querySelector('[class*="self"] [class*="name"], [class*="my-info"] [class*="name"], [class*="user-card"] [class*="name"]');
         if (selfEl) selfName = (selfEl.textContent || '').trim();
 
-        const voicePanel = document.querySelector('[class*="voice"], [class*="room-audio"], [class*="channel-connected"]');
         const channelEl = document.querySelector('[class*="voice"] [class*="channel-name"], [class*="room-title"]');
         const channelName = channelEl ? (channelEl.textContent || '').trim() : 'Oopz 语音频道';
 
@@ -2706,29 +3065,51 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         return { id: idStr, name: bestName, avatarUrl: bestAvatar, updatedAt: Date.now() };
     }
 
-    function lookupNetworkUserForTrack(t) {
-        const sdkUid = rtcTrackToUid.get(t.trackId) || '';
-        if (sdkUid) {
-            const sdkHit = lookupUserByIdOrAliases(sdkUid);
-            if (sdkHit) return sdkHit;
+    function lookupNetworkUserForTrack(t, cache) {
+        if (cache && cache.has(t.trackId)) {
+            return cache.get(t.trackId);
         }
 
-        const hintMsid = sdpTrackHints.get(t.trackId) || '';
-        const hintCname = sdpTrackHints.get(t.trackId + ':cname') || '';
-        const tokens = [sdkUid, t.streamId, t.trackId, hintMsid, hintCname].filter(Boolean);
-        for (const tok of tokens) {
-            const hit = lookupUserByIdOrAliases(tok);
-            if (hit) return hit;
-            for (const [idKey, info] of networkUserDirectory.entries()) {
-                if (idKey.length >= 4 && tok.includes(idKey) && (info.name || info.avatarUrl)) {
-                    return info;
+        let resolved = null;
+        const sdkUid = rtcTrackToUid.get(t.trackId) || '';
+        if (sdkUid) {
+            resolved = lookupUserByIdOrAliases(sdkUid);
+        }
+
+        if (!resolved) {
+            const hintMsid = sdpTrackHints.get(t.trackId) || '';
+            const hintCname = sdpTrackHints.get(t.trackId + ':cname') || '';
+            const tokens = [sdkUid, t.streamId, t.trackId, hintMsid, hintCname];
+            for (const tok of tokens) {
+                if (!tok) continue;
+                const hit = lookupUserByIdOrAliases(tok);
+                if (hit) {
+                    resolved = hit;
+                    break;
+                }
+                // Match 24-40 char hex UIDs (e.g. Oopz ObjectIds starting with digits) BEFORE 4-20 digit numeric IDs.
+                const matches = String(tok).match(/[0-9a-f]{24,40}|\d{4,20}/gi);
+                if (matches) {
+                    for (const subId of matches) {
+                        const subHit = lookupUserByIdOrAliases(subId);
+                        if (subHit) {
+                            resolved = subHit;
+                            break;
+                        }
+                    }
+                    if (resolved) break;
                 }
             }
         }
-        return null;
+
+        if (cache) {
+            cache.set(t.trackId, resolved);
+        }
+        return resolved;
     }
 
     const trackParticipantMap = new Map(); // trackId -> participant.id
+    const confirmedTrackParticipants = new Set(); // trackIds matched via exact SDK/signaling UID
 
     function buildCorrelatedState() {
         syncSdkTrackUidMappings();
@@ -2740,7 +3121,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
         for (const [tid, rec] of Array.from(capturedTracks.entries())) {
             if (!rec.track || rec.track.readyState === 'ended' || isLocalSenderTrack(tid)) {
-                cleanupTrack(tid);
+                cleanupTrack(tid, true);
             }
         }
 
@@ -2796,9 +3177,10 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         const visibleSet = new Set(visibleTrackRecords);
         for (const t of allTrackRecords) {
             t.suppressed = !visibleSet.has(t);
+            syncWorkletPauseState(t);
         }
 
-        // 1. Exact signaling/SDK UID <-> DOM participant matching first
+        // 1. Exact signaling/SDK UID <-> DOM participant matching first (evicting stale/speculative owners)
         for (const t of visibleTrackRecords) {
             const exactUid = rtcTrackToUid.get(t.trackId) || '';
             if (!exactUid) continue;
@@ -2807,7 +3189,16 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 p.id === (PLATFORM + ':' + exactUid)
             );
             if (exactP) {
+                for (const [otherTrackId, mappedPid] of Array.from(trackParticipantMap.entries())) {
+                    if (otherTrackId !== t.trackId &&
+                        mappedPid === exactP.id &&
+                        (rtcTrackToUid.get(otherTrackId) || '') !== exactUid) {
+                        trackParticipantMap.delete(otherTrackId);
+                        confirmedTrackParticipants.delete(otherTrackId);
+                    }
+                }
                 trackParticipantMap.set(t.trackId, exactP.id);
+                confirmedTrackParticipants.add(t.trackId);
             }
         }
 
@@ -2830,10 +3221,12 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             }
         }
 
+        const trackLookupCache = new Map();
+
         // 3. DOM order fallback only when neither exact participant nor network directory can resolve the track
         for (const t of visibleTrackRecords) {
             if (trackParticipantMap.has(t.trackId)) continue;
-            const netHit = lookupNetworkUserForTrack(t);
+            const netHit = lookupNetworkUserForTrack(t, trackLookupCache);
             if (netHit && netHit.name) continue;
             const candidate = remoteParticipants.find((p) => !assignedParticipantIds.has(p.id));
             if (candidate) {
@@ -2868,10 +3261,12 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         }
 
         const assignedChannelUids = new Set();
-        for (const t of visibleTrackRecords) {
-            const nu = lookupNetworkUserForTrack(t);
-            if (nu && nu.id) {
-                assignedChannelUids.add(nu.id);
+        if (channelRemoteUids.length > 0) {
+            for (const t of visibleTrackRecords) {
+                const nu = lookupNetworkUserForTrack(t, trackLookupCache);
+                if (nu && nu.id) {
+                    assignedChannelUids.add(nu.id);
+                }
             }
         }
 
@@ -2879,7 +3274,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         const tracks = visibleTrackRecords.map((t, idx) => {
             const pId = trackParticipantMap.get(t.trackId);
             const p = pId ? participantById.get(pId) : null;
-            let netUser = (!p || !p.name) ? lookupNetworkUserForTrack(t) : null;
+            let netUser = (!p || !p.name) ? lookupNetworkUserForTrack(t, trackLookupCache) : null;
 
             if (!p && (!netUser || !netUser.name) && channelRemoteUids.length > 0) {
                 let candUid = channelRemoteUids.find((u) => {
@@ -2945,6 +3340,22 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     const avatarFetchInFlight = new Set();
     const avatarFailedUrls = new Set();
 
+    function cacheAvatarDataUrl(rawUrl, dataUrl) {
+        avatarDataUrlCache.set(rawUrl, dataUrl);
+        while (avatarDataUrlCache.size > 200) {
+            const firstKey = avatarDataUrlCache.keys().next().value;
+            if (firstKey === undefined) break;
+            avatarDataUrlCache.delete(firstKey);
+        }
+    }
+
+    function markAvatarFailed(rawUrl) {
+        if (avatarFailedUrls.size >= 200) {
+            avatarFailedUrls.clear();
+        }
+        avatarFailedUrls.add(rawUrl);
+    }
+
     function drawBitmapToPngDataUrl(drawable) {
         if (!document) return '';
         const canvas = document.createElement('canvas');
@@ -2970,24 +3381,24 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                 try {
                     const dataUrl = drawBitmapToPngDataUrl(img);
                     if (dataUrl && dataUrl.startsWith('data:image/png')) {
-                        avatarDataUrlCache.set(rawUrl, dataUrl);
+                        cacheAvatarDataUrl(rawUrl, dataUrl);
                         pushDomState(true);
                     } else {
-                        avatarFailedUrls.add(rawUrl);
+                        markAvatarFailed(rawUrl);
                     }
                 } catch (_) {
-                    avatarFailedUrls.add(rawUrl);
+                    markAvatarFailed(rawUrl);
                 } finally {
                     avatarFetchInFlight.delete(rawUrl);
                 }
             };
             img.onerror = () => {
-                avatarFailedUrls.add(rawUrl);
+                markAvatarFailed(rawUrl);
                 avatarFetchInFlight.delete(rawUrl);
             };
             img.src = rawUrl;
         } catch (_) {
-            avatarFailedUrls.add(rawUrl);
+            markAvatarFailed(rawUrl);
             avatarFetchInFlight.delete(rawUrl);
         }
     }
@@ -3000,7 +3411,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
 
         avatarFetchInFlight.add(rawUrl);
         if (nativeFetch && typeof createImageBitmap === 'function') {
-            nativeFetch(rawUrl, { credentials: 'include' })
+            nativeFetch(rawUrl, { credentials: 'same-origin' })
                 .then((resp) => {
                     if (!resp || !resp.ok) throw new Error('http ' + (resp ? resp.status : 0));
                     return resp.blob();
@@ -3010,7 +3421,7 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
                     try {
                         const dataUrl = drawBitmapToPngDataUrl(bitmap);
                         if (dataUrl && dataUrl.startsWith('data:image/png')) {
-                            avatarDataUrlCache.set(rawUrl, dataUrl);
+                            cacheAvatarDataUrl(rawUrl, dataUrl);
                             avatarFetchInFlight.delete(rawUrl);
                             pushDomState(true);
                             return;
@@ -3030,6 +3441,14 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
     let lastStateJson = '';
     let lastHeartbeatAt = 0;
 
+    function avatarKeyForDiff(url) {
+        if (!url) return '';
+        if (!url.startsWith('data:')) return url;
+        const len = url.length;
+        const mid = len >> 1;
+        return 'd:' + len + ':' + url.slice(20, 36) + ':' + url.slice(Math.max(0, mid - 8), mid + 8) + ':' + url.slice(Math.max(0, len - 32), Math.max(0, len - 16));
+    }
+
     function pushDomState(force) {
         if (!wsOpen || !ws || ws.readyState !== WebSocket.OPEN) return;
         const state = buildCorrelatedState();
@@ -3037,8 +3456,8 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
             p: state.platform,
             v: state.inVoiceChannel,
             c: state.channelName,
-            t: state.tracks.map((x) => [x.trackSlot, x.trackId, x.speakerId, x.displayName, x.avatarUrl, x.isSpeaking]),
-            u: state.participants.map((x) => [x.id, x.name, x.avatarUrl, x.isSpeaking])
+            t: state.tracks.map((x) => [x.trackSlot, x.trackId, x.speakerId, x.displayName, avatarKeyForDiff(x.avatarUrl), x.isSpeaking]),
+            u: state.participants.map((x) => [x.id, x.name, avatarKeyForDiff(x.avatarUrl), x.isSpeaking])
         });
         const changed = compactKey !== lastStateJson;
         const now = Date.now();
@@ -3123,15 +3542,56 @@ registerProcessor('vv-pcm-extractor', VvPcmExtractorProcessor);
         });
     } catch (_) {}
 
+    function collectLivePeerConnectionTrackIds() {
+        const liveIds = new Set();
+        for (const pc of Array.from(peerConnections)) {
+            const cs = pc.connectionState;
+            const ics = pc.iceConnectionState;
+            if (cs === 'closed' || cs === 'failed' || ics === 'closed' || ics === 'failed') {
+                removePeerConnection(pc);
+                continue;
+            }
+            try {
+                if (typeof pc.getReceivers === 'function') {
+                    for (const r of pc.getReceivers()) {
+                        if (r && r.track && r.track.readyState === 'live') {
+                            liveIds.add(r.track.id);
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+        return liveIds;
+    }
+
     connectWebSocket();
     window.setInterval(() => {
-        for (const pc of peerConnections) {
+        for (const pc of Array.from(peerConnections)) {
+            const cs = pc.connectionState;
+            const ics = pc.iceConnectionState;
+            if (cs === 'closed' || cs === 'failed' || ics === 'closed' || ics === 'failed') {
+                removePeerConnection(pc);
+                continue;
+            }
             scanPeerConnectionReceivers(pc);
         }
+        const livePcTrackIds = collectLivePeerConnectionTrackIds();
         const now = Date.now();
         for (const [tid, rec] of Array.from(capturedTracks.entries())) {
-            if (rec.suppressed && !activeSdkRemoteTrackIds.has(tid) && rec.rms < 0.001 && (now - rec.lastActiveAt) > 4000) {
-                cleanupTrack(tid);
+            const trackEnded = !rec.track || rec.track.readyState === 'ended';
+            const lastActivity = Math.max(rec.lastActiveAt || 0, rec.createdAt || 0);
+            if (trackEnded ||
+                (rec.suppressed && !activeSdkRemoteTrackIds.has(tid) && !livePcTrackIds.has(tid) &&
+                 rec.rms < 0.001 && (now - lastActivity) > 4000)) {
+                cleanupTrack(tid, true);
+            }
+        }
+        // Prune stale rtcTrackToUid entries whose tracks are no longer captured or live on any PC.
+        if (rtcTrackToUid.size > 256) {
+            for (const tid of Array.from(rtcTrackToUid.keys())) {
+                if (!capturedTracks.has(tid) && !livePcTrackIds.has(tid)) {
+                    rtcTrackToUid.delete(tid);
+                }
             }
         }
         syncAllMediaElementsMuteState();

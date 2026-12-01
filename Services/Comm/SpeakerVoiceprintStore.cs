@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,17 +10,53 @@ using VoiceLockStudio.Services.Audio;
 namespace VoiceLockStudio.Services.Comm;
 
 /// <summary>
-/// Persists and retrieves per-speaker 16 kHz mono WAV voiceprint samples keyed by
-/// the remote participant's display name inside <c>%LocalAppData%\VoicierVoice\SpeakerVoiceprints</c>,
+/// Persists and retrieves per-speaker 16 kHz mono WAV voiceprint samples inside
+/// <c>%LocalAppData%\VoicierVoice\SpeakerVoiceprints</c>, keyed primarily by <c>(platform, speakerId)</c>
+/// with automatic backward-compatible fallback and migration from legacy display-name-keyed WAVs,
 /// keeping the user's own <c>user_raw_voice.wav</c> and caches completely isolated.
 /// </summary>
 public static class SpeakerVoiceprintStore
 {
     public const int SampleRate = CommAudioTrackContext.DspSampleRate;
     private const int MinValidSamples = SampleRate; // >= 1.0s
+    private const int MaxCacheEntries = 1024;
 
-    public static string StoreDirectory =>
+    private static readonly string CachedStoreDirectory =
         Path.Combine(AppSettings.GetAppDataDirectory(), "SpeakerVoiceprints");
+    private static readonly SearchValues<char> InvalidFileChars =
+        SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static readonly ConcurrentDictionary<string, bool> HasVoiceprintCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static string StoreDirectory => CachedStoreDirectory;
+
+    public static bool IsUsableSpeakerId(string? speakerId)
+    {
+        if (string.IsNullOrWhiteSpace(speakerId))
+        {
+            return false;
+        }
+
+        string trimmed = speakerId.Trim();
+        return !trimmed.StartsWith("track:", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("unknown", StringComparison.OrdinalIgnoreCase) &&
+               !trimmed.Equals("speaker", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string GetVoiceprintFilePath(VoiceCommPlatform? platform, string? speakerId, string? speakerDisplayName)
+    {
+        if (platform.HasValue && IsUsableSpeakerId(speakerId))
+        {
+            string platKey = platform.Value.ToProtocolKey();
+            string trimmedId = speakerId!.Trim();
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{platKey}:{trimmedId.ToLowerInvariant()}"));
+            string hash8 = Convert.ToHexStringLower(hash.AsSpan(0, 4));
+            string prefix = BuildSafePrefix(trimmedId, maxLength: 24, fallback: "id");
+            return Path.Combine(StoreDirectory, $"{platKey}_{prefix}_{hash8}.wav");
+        }
+
+        return GetVoiceprintFilePath(speakerDisplayName);
+    }
 
     public static string GetVoiceprintFilePath(string? speakerDisplayName)
     {
@@ -36,17 +74,160 @@ public static class SpeakerVoiceprintStore
 
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(trimmed.ToLowerInvariant()));
         string hash8 = Convert.ToHexStringLower(hash.AsSpan(0, 4));
+        string prefix = BuildSafePrefix(trimmed, maxLength: 32, fallback: "speaker");
+        return Path.Combine(StoreDirectory, $"{prefix}_{hash8}.wav");
+    }
 
-        char[] invalidChars = Path.GetInvalidFileNameChars();
-        var sb = new StringBuilder(32);
-        foreach (char ch in trimmed)
+    public static string ResolveExistingVoiceprintPath(VoiceCommPlatform? platform, string? speakerId, string? speakerDisplayName)
+    {
+        string primary = GetVoiceprintFilePath(platform, speakerId, speakerDisplayName);
+        if (!string.IsNullOrEmpty(primary) && HasValidFileCached(primary))
         {
-            if (sb.Length >= 32)
+            return primary;
+        }
+
+        string legacy = GetVoiceprintFilePath(speakerDisplayName);
+        if (!string.IsNullOrEmpty(legacy) &&
+            !string.Equals(legacy, primary, StringComparison.OrdinalIgnoreCase) &&
+            HasValidFileCached(legacy))
+        {
+            return legacy;
+        }
+
+        return string.Empty;
+    }
+
+    public static bool HasVoiceprint(string? speakerDisplayName) =>
+        HasVoiceprint(platform: null, speakerId: null, speakerDisplayName: speakerDisplayName);
+
+    public static bool HasVoiceprint(VoiceCommPlatform? platform, string? speakerId, string? speakerDisplayName)
+    {
+        string primary = GetVoiceprintFilePath(platform, speakerId, speakerDisplayName);
+        if (!string.IsNullOrEmpty(primary) && HasValidFileCached(primary))
+        {
+            return true;
+        }
+
+        string legacy = GetVoiceprintFilePath(speakerDisplayName);
+        if (!string.IsNullOrEmpty(legacy) &&
+            !string.Equals(legacy, primary, StringComparison.OrdinalIgnoreCase) &&
+            HasValidFileCached(legacy))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static string SaveVoiceprint16k(string speakerDisplayName, ReadOnlySpan<float> mono16kSamples) =>
+        SaveVoiceprint16k(platform: null, speakerId: null, speakerDisplayName: speakerDisplayName, mono16kSamples: mono16kSamples);
+
+    public static string SaveVoiceprint16k(
+        VoiceCommPlatform? platform,
+        string? speakerId,
+        string? speakerDisplayName,
+        ReadOnlySpan<float> mono16kSamples)
+    {
+        string path = GetVoiceprintFilePath(platform, speakerId, speakerDisplayName);
+        if (string.IsNullOrEmpty(path))
+        {
+            return string.Empty;
+        }
+
+        WriteWavAtomically(path, mono16kSamples);
+        return path;
+    }
+
+    public static bool TryLoadVoiceprint16k(string? speakerDisplayName, out float[] mono16kSamples) =>
+        TryLoadVoiceprint16k(platform: null, speakerId: null, speakerDisplayName: speakerDisplayName, out mono16kSamples);
+
+    public static bool TryLoadVoiceprint16k(
+        VoiceCommPlatform? platform,
+        string? speakerId,
+        string? speakerDisplayName,
+        out float[] mono16kSamples)
+    {
+        mono16kSamples = [];
+        string primary = GetVoiceprintFilePath(platform, speakerId, speakerDisplayName);
+        if (!string.IsNullOrEmpty(primary) && TryLoadFromPath(primary, out mono16kSamples))
+        {
+            return true;
+        }
+
+        string legacy = GetVoiceprintFilePath(speakerDisplayName);
+        if (!string.IsNullOrEmpty(legacy) &&
+            !string.Equals(legacy, primary, StringComparison.OrdinalIgnoreCase) &&
+            TryLoadFromPath(legacy, out mono16kSamples))
+        {
+            // Auto-migrate legacy display-name WAV to isolated (platform, speakerId) primary path.
+            if (!string.IsNullOrEmpty(primary))
+            {
+                try
+                {
+                    WriteWavAtomically(primary, mono16kSamples);
+                }
+                catch
+                {
+                    // Best-effort migration; keep loaded samples even if disk copy fails.
+                }
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    public static void DeleteVoiceprint(string? speakerDisplayName) =>
+        DeleteVoiceprint(platform: null, speakerId: null, speakerDisplayName: speakerDisplayName);
+
+    public static void DeleteVoiceprint(VoiceCommPlatform? platform, string? speakerId, string? speakerDisplayName)
+    {
+        string primary = GetVoiceprintFilePath(platform, speakerId, speakerDisplayName);
+        if (!string.IsNullOrEmpty(primary))
+        {
+            DeletePathSafe(primary);
+        }
+
+        string legacy = GetVoiceprintFilePath(speakerDisplayName);
+        if (!string.IsNullOrEmpty(legacy) &&
+            !string.Equals(legacy, primary, StringComparison.OrdinalIgnoreCase))
+        {
+            DeletePathSafe(legacy);
+        }
+    }
+
+    private static string BuildSafePrefix(string input, int maxLength, string fallback)
+    {
+        var sb = new StringBuilder(maxLength);
+        for (int i = 0; i < input.Length; i++)
+        {
+            char ch = input[i];
+            if (char.IsHighSurrogate(ch))
+            {
+                if (i + 1 < input.Length && char.IsLowSurrogate(input[i + 1]))
+                {
+                    if (sb.Length + 2 > maxLength)
+                    {
+                        break;
+                    }
+                    sb.Append(ch);
+                    sb.Append(input[i + 1]);
+                    i++;
+                }
+                continue;
+            }
+
+            if (char.IsLowSurrogate(ch))
+            {
+                continue;
+            }
+
+            if (sb.Length >= maxLength)
             {
                 break;
             }
 
-            if (char.IsWhiteSpace(ch) || Array.IndexOf(invalidChars, ch) >= 0 || ch is '.' or '/')
+            if (char.IsWhiteSpace(ch) || InvalidFileChars.Contains(ch) || ch is '.' or '/')
             {
                 if (sb.Length > 0 && sb[^1] != '_')
                 {
@@ -60,69 +241,91 @@ public static class SpeakerVoiceprintStore
         }
 
         string prefix = sb.ToString().Trim('_');
-        if (string.IsNullOrEmpty(prefix))
-        {
-            prefix = "speaker";
-        }
-
-        return Path.Combine(StoreDirectory, $"{prefix}_{hash8}.wav");
+        return string.IsNullOrEmpty(prefix) ? fallback : prefix;
     }
 
-    public static bool HasVoiceprint(string? speakerDisplayName)
+    private static void SetCacheEntry(string path, bool exists)
     {
-        string path = GetVoiceprintFilePath(speakerDisplayName);
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        if (HasVoiceprintCache.Count >= MaxCacheEntries)
         {
-            return false;
+            HasVoiceprintCache.Clear();
+        }
+        HasVoiceprintCache[path] = exists;
+    }
+
+    private static bool HasValidFileCached(string path)
+    {
+        if (HasVoiceprintCache.TryGetValue(path, out bool cached))
+        {
+            return cached;
         }
 
+        bool valid = false;
+        if (File.Exists(path))
+        {
+            try
+            {
+                valid = new FileInfo(path).Length > 1024;
+            }
+            catch
+            {
+                valid = false;
+            }
+        }
+
+        SetCacheEntry(path, valid);
+        return valid;
+    }
+
+    private static void WriteWavAtomically(string path, ReadOnlySpan<float> mono16kSamples)
+    {
+        Directory.CreateDirectory(StoreDirectory);
+        string tempPath = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
-            return new FileInfo(path).Length > 1024;
+            WaveFormat format = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, 1);
+            using (var writer = new WaveFileWriter(tempPath, format))
+            {
+                float[] copy = mono16kSamples.ToArray();
+                writer.WriteSamples(copy, 0, copy.Length);
+                writer.Flush();
+            }
+
+            File.Move(tempPath, path, overwrite: true);
+            SetCacheEntry(path, true);
         }
-        catch
+        finally
         {
-            return false;
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
     }
 
-    public static string SaveVoiceprint16k(string speakerDisplayName, ReadOnlySpan<float> mono16kSamples)
-    {
-        string path = GetVoiceprintFilePath(speakerDisplayName);
-        if (string.IsNullOrEmpty(path))
-        {
-            return string.Empty;
-        }
-
-        Directory.CreateDirectory(StoreDirectory);
-        string tempPath = $"{path}.{Environment.ProcessId}.tmp";
-
-        WaveFormat format = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, 1);
-        using (var writer = new WaveFileWriter(tempPath, format))
-        {
-            float[] copy = mono16kSamples.ToArray();
-            writer.WriteSamples(copy, 0, copy.Length);
-            writer.Flush();
-        }
-
-        File.Move(tempPath, path, overwrite: true);
-        return path;
-    }
-
-    public static bool TryLoadVoiceprint16k(string? speakerDisplayName, out float[] mono16kSamples)
+    private static bool TryLoadFromPath(string path, out float[] mono16kSamples)
     {
         mono16kSamples = [];
-        string path = GetVoiceprintFilePath(speakerDisplayName);
         if (string.IsNullOrEmpty(path) || !File.Exists(path))
         {
+            if (!string.IsNullOrEmpty(path))
+            {
+                SetCacheEntry(path, false);
+            }
             return false;
         }
 
         try
         {
-            using var reader = new AudioFileReader(path);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var waveReader = new WaveFileReader(fs);
+            ISampleProvider reader = waveReader.ToSampleProvider();
             int srcChannels = Math.Max(1, reader.WaveFormat.Channels);
             int srcRate = reader.WaveFormat.SampleRate;
+            if (srcRate <= 0)
+            {
+                return false;
+            }
 
             var monoList = new List<float>(Math.Max(MinValidSamples, srcRate * 5));
             float[] readBuf = new float[srcChannels * 2048];
@@ -134,7 +337,8 @@ public static class SpeakerVoiceprintStore
                 {
                     if (srcChannels == 1)
                     {
-                        monoList.Add(readBuf[f]);
+                        float s = readBuf[f];
+                        monoList.Add(float.IsFinite(s) ? s : 0f);
                     }
                     else
                     {
@@ -142,7 +346,11 @@ public static class SpeakerVoiceprintStore
                         int baseIdx = f * srcChannels;
                         for (int c = 0; c < srcChannels; c++)
                         {
-                            sum += readBuf[baseIdx + c];
+                            float s = readBuf[baseIdx + c];
+                            if (float.IsFinite(s))
+                            {
+                                sum += s;
+                            }
                         }
                         monoList.Add(sum / srcChannels);
                     }
@@ -177,6 +385,7 @@ public static class SpeakerVoiceprintStore
             }
 
             mono16kSamples = mono;
+            SetCacheEntry(path, true);
             return true;
         }
         catch
@@ -186,10 +395,9 @@ public static class SpeakerVoiceprintStore
         }
     }
 
-    public static void DeleteVoiceprint(string? speakerDisplayName)
+    private static void DeletePathSafe(string path)
     {
-        string path = GetVoiceprintFilePath(speakerDisplayName);
-        if (!string.IsNullOrEmpty(path) && File.Exists(path))
+        if (File.Exists(path))
         {
             try
             {
@@ -197,8 +405,10 @@ public static class SpeakerVoiceprintStore
             }
             catch
             {
-                // Best-effort cleanup.
+                // Best-effort cleanup; only clear cache if deletion actually succeeded.
             }
         }
+
+        SetCacheEntry(path, File.Exists(path));
     }
 }

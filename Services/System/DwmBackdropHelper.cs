@@ -231,7 +231,18 @@ public static class DwmBackdropHelper
 
             if (_windowRef.TryGetTarget(out Window? window))
             {
-                window.Dispatcher.BeginInvoke(() => UpdateTitleBarTheme(window));
+                window.Dispatcher.BeginInvoke(() =>
+                {
+                    UpdateTitleBarTheme(window);
+                    if (CurrentThemePreference == AppThemePreference.System)
+                    {
+                        ThemeChanged?.Invoke(null, AppThemePreference.System);
+                    }
+                });
+            }
+            else
+            {
+                SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             }
         }
 

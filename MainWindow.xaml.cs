@@ -144,6 +144,26 @@ public partial class MainWindow : Window
 
     private void CompleteSplashImmediately()
     {
+        SplashV1Translate.BeginAnimation(TranslateTransform.XProperty, null);
+        SplashV1Translate.BeginAnimation(TranslateTransform.YProperty, null);
+        SplashV1Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        SplashV1Scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        SplashV2Translate.BeginAnimation(TranslateTransform.XProperty, null);
+        SplashV2Translate.BeginAnimation(TranslateTransform.YProperty, null);
+        SplashV2Scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+        SplashV2Scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+        SplashWhiteBackdrop.BeginAnimation(OpacityProperty, null);
+        SplashRest1.BeginAnimation(OpacityProperty, null);
+        SplashRest2.BeginAnimation(OpacityProperty, null);
+        if (SplashV1.Foreground is SolidColorBrush b1 && !b1.IsFrozen)
+        {
+            b1.BeginAnimation(SolidColorBrush.ColorProperty, null);
+        }
+        if (SplashV2.Foreground is SolidColorBrush b2 && !b2.IsFrozen)
+        {
+            b2.BeginAnimation(SolidColorBrush.ColorProperty, null);
+        }
+
         HeaderKaomoji.SetFlightTargetsHidden(false);
         SplashOverlay.Visibility = Visibility.Collapsed;
         SplashOverlay.IsHitTestVisible = false;

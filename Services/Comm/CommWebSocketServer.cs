@@ -29,6 +29,13 @@ public sealed record CommAudioPacket(
     int SampleRate,
     float[] Samples);
 
+public delegate void CommAudioFrameSpanHandler(
+    Guid sessionId,
+    VoiceCommPlatform platform,
+    ushort trackSlot,
+    int sampleRate,
+    ReadOnlySpan<float> samples);
+
 /// <summary>
 /// Loopback WebSocket server backed by <see cref="TcpListener"/> + <see cref="WebSocket.CreateFromStream"/>
 /// (requiring no Windows HTTP URL ACL or administrator privileges) receiving isolated WebRTC PCM frames
@@ -37,14 +44,117 @@ public sealed record CommAudioPacket(
 public sealed class CommWebSocketServer : IDisposable
 {
     public const int DefaultPort = 41957;
+    private const int MaxConnections = 16;
+    private const int MaxHandshakeBytes = 16 * 1024;
+    private const int MaxMessageBytes = 2 * 1024 * 1024;
+    private const int MaxTracksPerState = 64;
+    private const int MaxParticipantsPerState = 256;
+    private const int MaxAvatarHttpsUrlLength = 2048;
+    private const int MaxAvatarDataUrlLength = 512 * 1024;
     private const uint AudioMagicVva1 = 0x31415656; // Little-endian "VVA1" ('V','V','A','1')
     private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private static readonly byte[] FocusTabPayload = "{\"type\":\"focus_tab\"}"u8.ToArray();
+    private static readonly byte[] PassthroughRestorePayload = "{\"type\":\"passthrough_restore\",\"enabled\":true}"u8.ToArray();
+
+    private static readonly HashSet<string> AllowedOrigins = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "https://web.oopz.cn",
+        "https://oopz.cn",
+        "https://discord.com",
+        "https://ptb.discord.com",
+        "https://canary.discord.com",
+        "https://www.kookapp.cn",
+        "https://kookapp.cn",
+        "https://www.kaiheila.cn",
+        "https://kaiheila.cn"
+    };
+
+    private sealed class PrefixedReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly byte[] _prefix;
+        private int _prefixOffset;
+        private readonly int _prefixEnd;
+
+        public PrefixedReadStream(Stream inner, byte[] prefix, int offset, int count)
+        {
+            _inner = inner;
+            _prefix = prefix;
+            _prefixOffset = offset;
+            _prefixEnd = offset + count;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => _inner.CanWrite;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.WriteAsync(buffer, cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_prefixOffset < _prefixEnd)
+            {
+                int copy = Math.Min(count, _prefixEnd - _prefixOffset);
+                Buffer.BlockCopy(_prefix, _prefixOffset, buffer, offset, copy);
+                _prefixOffset += copy;
+                return copy;
+            }
+            return _inner.Read(buffer, offset, count);
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (_prefixOffset < _prefixEnd)
+            {
+                int copy = Math.Min(buffer.Length, _prefixEnd - _prefixOffset);
+                _prefix.AsSpan(_prefixOffset, copy).CopyTo(buffer);
+                _prefixOffset += copy;
+                return copy;
+            }
+            return _inner.Read(buffer);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            if (_prefixOffset < _prefixEnd)
+            {
+                int copy = Math.Min(count, _prefixEnd - _prefixOffset);
+                Buffer.BlockCopy(_prefix, _prefixOffset, buffer, offset, copy);
+                _prefixOffset += copy;
+                return Task.FromResult(copy);
+            }
+            return _inner.ReadAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_prefixOffset < _prefixEnd)
+            {
+                int copy = Math.Min(buffer.Length, _prefixEnd - _prefixOffset);
+                _prefix.AsSpan(_prefixOffset, copy).CopyTo(buffer.Span);
+                _prefixOffset += copy;
+                return ValueTask.FromResult(copy);
+            }
+            return _inner.ReadAsync(buffer, cancellationToken);
+        }
+    }
 
     private sealed class ClientSession
     {
         public required Guid Id { get; init; }
         public required TcpClient TcpClient { get; init; }
         public required WebSocket WebSocket { get; init; }
+        public SemaphoreSlim SendLock { get; } = new(1, 1);
         public VoiceCommPlatform Platform { get; set; } = VoiceCommPlatform.Oopz;
         public bool HasPlatform { get; set; }
         public string TabTitle { get; set; } = string.Empty;
@@ -58,7 +168,8 @@ public sealed class CommWebSocketServer : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
     private int _boundPort;
-    private bool _disposed;
+    private int _activeConnections;
+    private volatile bool _disposed;
 
     public CommWebSocketServer(int port = DefaultPort)
     {
@@ -68,31 +179,151 @@ public sealed class CommWebSocketServer : IDisposable
     public int BoundPort => _boundPort;
     public bool IsRunning => _listener is not null && !_disposed;
 
+    public static bool IsOriginAllowed(string? origin) =>
+        !string.IsNullOrWhiteSpace(origin) && AllowedOrigins.Contains(origin.Trim());
+
+    public static string SanitizeAvatarUrl(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = rawUrl.Trim();
+        if (trimmed.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+        {
+            if (trimmed.Length > MaxAvatarDataUrlLength)
+            {
+                return string.Empty;
+            }
+
+            if (trimmed.StartsWith("data:image/png;base64,", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("data:image/jpg;base64,", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("data:image/webp;base64,", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("data:image/gif;base64,", StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmed;
+            }
+            return string.Empty;
+        }
+
+        if (trimmed.Length > MaxAvatarHttpsUrlLength)
+        {
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+            uri.IsLoopback ||
+            string.IsNullOrWhiteSpace(uri.DnsSafeHost))
+        {
+            return string.Empty;
+        }
+
+        string host = uri.DnsSafeHost.Trim().TrimEnd('.');
+        if (string.IsNullOrEmpty(host))
+        {
+            return string.Empty;
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? ip) && IsPrivateOrLocalAddress(ip))
+        {
+            return string.Empty;
+        }
+
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        return trimmed;
+    }
+
+    internal static bool IsPrivateOrLocalAddress(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip) ||
+            ip.Equals(IPAddress.Any) ||
+            ip.Equals(IPAddress.IPv6Any) ||
+            ip.Equals(IPAddress.None) ||
+            ip.Equals(IPAddress.IPv6None) ||
+            ip.IsIPv6LinkLocal ||
+            ip.IsIPv6SiteLocal ||
+            ip.IsIPv6UniqueLocal ||
+            ip.IsIPv6Multicast ||
+            ip.IsIPv6Teredo)
+        {
+            return true;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            byte[] b = ip.GetAddressBytes();
+            return b[0] == 0 ||
+                   b[0] == 10 ||
+                   b[0] == 127 ||
+                   (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+                   (b[0] == 169 && b[1] == 254) ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 0 && b[2] == 0) ||
+                   (b[0] == 192 && b[1] == 168) ||
+                   (b[0] == 198 && (b[1] == 18 || b[1] == 19)) ||
+                   b[0] >= 224;
+        }
+
+        return false;
+    }
+
     public event EventHandler<(Guid SessionId, VoiceCommPlatform Platform, string TabTitle)>? ClientHelloReceived;
     public event EventHandler<Guid>? ClientDisconnected;
     public event EventHandler<CommStateMessage>? StateReceived;
     public event EventHandler<CommAudioPacket>? AudioFrameReceived;
+    public event CommAudioFrameSpanHandler? AudioFrameSpanReceived;
 
     public bool TrySendFocusTab(VoiceCommPlatform platform)
     {
-        byte[] payload = Encoding.UTF8.GetBytes("{\"type\":\"focus_tab\"}");
         bool sent = false;
         foreach (ClientSession s in _sessions.Values)
         {
             if (s.HasPlatform && s.Platform == platform && s.WebSocket.State == WebSocketState.Open)
             {
-                try
-                {
-                    _ = s.WebSocket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
-                    sent = true;
-                }
-                catch
-                {
-                    // Ignore transient send failures.
-                }
+                _ = SendTextSafeAsync(s, FocusTabPayload);
+                sent = true;
             }
         }
         return sent;
+    }
+
+    private static async Task SendTextSafeAsync(ClientSession session, ReadOnlyMemory<byte> payload)
+    {
+        try
+        {
+            await session.SendLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (session.WebSocket.State == WebSocketState.Open)
+                {
+                    await session.WebSocket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
+        }
+        catch
+        {
+            // Ignore transient send or disposal races.
+        }
     }
 
     public bool TryStart()
@@ -132,8 +363,26 @@ public sealed class CommWebSocketServer : IDisposable
             try
             {
                 tcp = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
+                if (Interlocked.Increment(ref _activeConnections) > MaxConnections)
+                {
+                    Interlocked.Decrement(ref _activeConnections);
+                    try
+                    {
+                        using NetworkStream rejectStream = tcp.GetStream();
+                        byte[] busy = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"u8.ToArray();
+                        rejectStream.Write(busy, 0, busy.Length);
+                    }
+                    catch
+                    {
+                    }
+                    tcp.Dispose();
+                    continue;
+                }
+
                 tcp.NoDelay = true;
-                _ = Task.Run(() => HandleConnectionAsync(tcp, cancellationToken), CancellationToken.None);
+                TcpClient accepted = tcp;
+                tcp = null;
+                _ = Task.Run(() => HandleConnectionAsync(accepted, cancellationToken), CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -160,31 +409,34 @@ public sealed class CommWebSocketServer : IDisposable
     {
         Guid sessionId = Guid.NewGuid();
         WebSocket? ws = null;
+        ClientSession? session = null;
+        bool registered = false;
 
         try
         {
             using (tcp)
             {
                 using NetworkStream stream = tcp.GetStream();
-                string? secWebSocketKey = await TryPerformHandshakeAsync(stream, cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(secWebSocketKey))
+                (string? secWebSocketKey, Stream? upgradeStream) = await TryPerformHandshakeAsync(stream, _boundPort, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(secWebSocketKey) || upgradeStream is null)
                 {
                     return;
                 }
 
                 ws = WebSocket.CreateFromStream(
-                    stream,
+                    upgradeStream,
                     isServer: true,
                     subProtocol: null,
                     keepAliveInterval: TimeSpan.FromSeconds(15));
 
-                var session = new ClientSession
+                session = new ClientSession
                 {
                     Id = sessionId,
                     TcpClient = tcp,
                     WebSocket = ws
                 };
                 _sessions[sessionId] = session;
+                registered = true;
 
                 await ReceiveLoopAsync(session, cancellationToken).ConfigureAwait(false);
             }
@@ -195,39 +447,91 @@ public sealed class CommWebSocketServer : IDisposable
         }
         finally
         {
-            _sessions.TryRemove(sessionId, out _);
+            Interlocked.Decrement(ref _activeConnections);
+            if (registered)
+            {
+                _sessions.TryRemove(sessionId, out _);
+            }
             ws?.Dispose();
-            ClientDisconnected?.Invoke(this, sessionId);
+            try { session?.SendLock.Dispose(); } catch { }
+            if (registered)
+            {
+                ClientDisconnected?.Invoke(this, sessionId);
+            }
         }
     }
 
-    private static async Task<string?> TryPerformHandshakeAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private static bool IsAllowedHostHeader(string? hostHeader, int boundPort)
     {
-        byte[] buf = new byte[8192];
+        if (string.IsNullOrWhiteSpace(hostHeader))
+        {
+            return false;
+        }
+
+        string trimmed = hostHeader.Trim();
+        return string.Equals(trimmed, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase) ||
+               (boundPort > 0 && (
+                   string.Equals(trimmed, $"127.0.0.1:{boundPort}", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(trimmed, $"localhost:{boundPort}", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static async Task<(string? Key, Stream? UpgradeStream)> TryPerformHandshakeAsync(
+        NetworkStream stream,
+        int boundPort,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+        CancellationToken token = timeoutCts.Token;
+
+        byte[] buf = new byte[MaxHandshakeBytes];
         int total = 0;
+        int headerEnd = -1;
 
         while (total < buf.Length)
         {
-            int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), cancellationToken).ConfigureAwait(false);
+            int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), token).ConfigureAwait(false);
             if (read <= 0)
             {
-                return null;
+                return (null, null);
             }
             total += read;
 
-            if (Encoding.ASCII.GetString(buf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+            headerEnd = buf.AsSpan(0, total).IndexOf("\r\n\r\n"u8);
+            if (headerEnd >= 0)
             {
                 break;
             }
         }
 
-        string req = Encoding.ASCII.GetString(buf, 0, total);
-        string[] lines = req.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
-        string? wsKey = null;
-        bool isUpgrade = false;
-
-        foreach (string line in lines)
+        if (headerEnd < 0)
         {
+            byte[] tooLarge = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await stream.WriteAsync(tooLarge, token).ConfigureAwait(false);
+            await stream.FlushAsync(token).ConfigureAwait(false);
+            return (null, null);
+        }
+
+        string req = Encoding.ASCII.GetString(buf, 0, headerEnd);
+        string[] lines = req.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0 || !lines[0].StartsWith("GET ", StringComparison.Ordinal))
+        {
+            byte[] badMethod = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await stream.WriteAsync(badMethod, token).ConfigureAwait(false);
+            await stream.FlushAsync(token).ConfigureAwait(false);
+            return (null, null);
+        }
+
+        string? wsKey = null;
+        string? hostHeader = null;
+        string? originHeader = null;
+        bool isUpgrade = false;
+        bool hasConnectionUpgrade = false;
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
             int colon = line.IndexOf(':');
             if (colon <= 0)
             {
@@ -242,18 +546,39 @@ public sealed class CommWebSocketServer : IDisposable
             {
                 isUpgrade = true;
             }
+            else if (name.Equals("Connection", StringComparison.OrdinalIgnoreCase) &&
+                     value.Contains("upgrade", StringComparison.OrdinalIgnoreCase))
+            {
+                hasConnectionUpgrade = true;
+            }
             else if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
             {
                 wsKey = value;
             }
+            else if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            {
+                hostHeader = value;
+            }
+            else if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase))
+            {
+                originHeader = value;
+            }
         }
 
-        if (!isUpgrade || string.IsNullOrWhiteSpace(wsKey))
+        if (!IsAllowedHostHeader(hostHeader, boundPort) || !IsOriginAllowed(originHeader))
         {
-            byte[] badReq = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-            await stream.WriteAsync(badReq, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            return null;
+            byte[] forbidden = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await stream.WriteAsync(forbidden, token).ConfigureAwait(false);
+            await stream.FlushAsync(token).ConfigureAwait(false);
+            return (null, null);
+        }
+
+        if (!isUpgrade || !hasConnectionUpgrade || string.IsNullOrWhiteSpace(wsKey) || wsKey.Length > 128)
+        {
+            byte[] badReq = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await stream.WriteAsync(badReq, token).ConfigureAwait(false);
+            await stream.FlushAsync(token).ConfigureAwait(false);
+            return (null, null);
         }
 
         string acceptSource = wsKey + WebSocketGuid;
@@ -266,9 +591,14 @@ public sealed class CommWebSocketServer : IDisposable
             "Upgrade: websocket\r\n" +
             $"Sec-WebSocket-Accept: {acceptKey}\r\n\r\n";
         byte[] respBytes = Encoding.ASCII.GetBytes(response);
-        await stream.WriteAsync(respBytes, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        return wsKey;
+        await stream.WriteAsync(respBytes, token).ConfigureAwait(false);
+        await stream.FlushAsync(token).ConfigureAwait(false);
+
+        int bodyStart = headerEnd + 4;
+        Stream upgradeStream = total > bodyStart
+            ? new PrefixedReadStream(stream, buf, bodyStart, total - bodyStart)
+            : stream;
+        return (wsKey, upgradeStream);
     }
 
     private async Task ReceiveLoopAsync(ClientSession session, CancellationToken cancellationToken)
@@ -296,36 +626,64 @@ public sealed class CommWebSocketServer : IDisposable
                 break;
             }
 
-            if (result.Count > 0)
+            ReadOnlyMemory<byte> payloadMem;
+            if (result.EndOfMessage && messageStream.Length == 0)
             {
-                messageStream.Write(chunk, 0, result.Count);
+                payloadMem = chunk.AsMemory(0, result.Count);
             }
-
-            if (!result.EndOfMessage)
+            else
             {
-                if (messageStream.Length > 2 * 1024 * 1024)
+                if (messageStream.Length + result.Count > MaxMessageBytes)
                 {
-                    messageStream.SetLength(0);
+                    try
+                    {
+                        await session.WebSocket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                    break;
                 }
-                continue;
+
+                if (result.Count > 0)
+                {
+                    messageStream.Write(chunk, 0, result.Count);
+                }
+
+                if (!result.EndOfMessage)
+                {
+                    continue;
+                }
+
+                payloadMem = messageStream.GetBuffer().AsMemory(0, (int)messageStream.Length);
             }
 
-            ReadOnlySpan<byte> payload = messageStream.GetBuffer().AsSpan(0, (int)messageStream.Length);
             if (result.MessageType == WebSocketMessageType.Binary)
             {
-                HandleBinaryAudio(session, payload);
+                HandleBinaryAudio(session, payloadMem.Span);
             }
             else if (result.MessageType == WebSocketMessageType.Text)
             {
-                HandleTextControl(session, payload);
+                HandleTextControl(session, payloadMem);
             }
 
-            messageStream.SetLength(0);
+            if (messageStream.Length > 0)
+            {
+                messageStream.SetLength(0);
+            }
         }
     }
 
     private void HandleBinaryAudio(ClientSession session, ReadOnlySpan<byte> payload)
     {
+        CommAudioFrameSpanHandler? spanHandler = AudioFrameSpanReceived;
+        EventHandler<CommAudioPacket>? packetHandler = AudioFrameReceived;
+        if (spanHandler is null && packetHandler is null)
+        {
+            return;
+        }
+
         if (payload.Length < 16)
         {
             return;
@@ -340,7 +698,7 @@ public sealed class CommWebSocketServer : IDisposable
         ushort trackSlot = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
         ushort channels = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(6, 2));
         int sampleRate = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(8, 4));
-        if (trackSlot == 0 || channels == 0 || sampleRate is < 8000 or > 192000)
+        if (trackSlot == 0 || channels != 1 || sampleRate is < 8000 or > 384000)
         {
             return;
         }
@@ -352,19 +710,49 @@ public sealed class CommWebSocketServer : IDisposable
             return;
         }
 
-        float[] samples = new float[sampleCount];
-        MemoryMarshal.Cast<byte, float>(floatBytes.Slice(0, sampleCount * sizeof(float))).CopyTo(samples);
-        AudioFrameReceived?.Invoke(this, new CommAudioPacket(session.Id, session.Platform, trackSlot, sampleRate, samples));
+        ReadOnlySpan<float> sampleSpan = MemoryMarshal.Cast<byte, float>(floatBytes.Slice(0, sampleCount * sizeof(float)));
+        spanHandler?.Invoke(session.Id, session.Platform, trackSlot, sampleRate, sampleSpan);
+
+        if (packetHandler is not null)
+        {
+            float[] samples = sampleSpan.ToArray();
+            packetHandler.Invoke(this, new CommAudioPacket(session.Id, session.Platform, trackSlot, sampleRate, samples));
+        }
     }
 
-    private void HandleTextControl(ClientSession session, ReadOnlySpan<byte> payload)
+    private static string? TryGetJsonString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out JsonElement el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private static bool TryGetJsonBool(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out JsonElement el) && el.ValueKind == JsonValueKind.True;
+
+    private static bool TryGetJsonInt32(JsonElement obj, string propertyName, out int value)
+    {
+        if (obj.TryGetProperty(propertyName, out JsonElement el) &&
+            el.ValueKind == JsonValueKind.Number &&
+            el.TryGetInt32(out value))
+        {
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private void HandleTextControl(ClientSession session, ReadOnlyMemory<byte> payload)
     {
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(Encoding.UTF8.GetString(payload));
+            using JsonDocument doc = JsonDocument.Parse(payload);
             JsonElement root = doc.RootElement;
-            string? msgType = root.TryGetProperty("type", out JsonElement typeEl) ? typeEl.GetString() : null;
-            string? platformStr = root.TryGetProperty("platform", out JsonElement platEl) ? platEl.GetString() : null;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            string? msgType = TryGetJsonString(root, "type");
+            string? platformStr = TryGetJsonString(root, "platform");
 
             if (VoiceCommPlatformExtensions.TryParseProtocolKey(platformStr, out VoiceCommPlatform platform))
             {
@@ -372,7 +760,7 @@ public sealed class CommWebSocketServer : IDisposable
                 session.HasPlatform = true;
             }
 
-            string? titleStr = root.TryGetProperty("title", out JsonElement titleEl) ? titleEl.GetString() : null;
+            string? titleStr = TryGetJsonString(root, "title");
             if (!string.IsNullOrWhiteSpace(titleStr))
             {
                 session.TabTitle = titleStr.Trim();
@@ -389,27 +777,45 @@ public sealed class CommWebSocketServer : IDisposable
 
             if (string.Equals(msgType, "state", StringComparison.OrdinalIgnoreCase) && session.HasPlatform)
             {
-                bool inVoiceChannel = root.TryGetProperty("inVoiceChannel", out JsonElement ivc) && ivc.GetBoolean();
-                string channelName = root.TryGetProperty("channelName", out JsonElement chEl) ? (chEl.GetString() ?? string.Empty) : string.Empty;
-                string selfName = root.TryGetProperty("selfName", out JsonElement selfEl) ? (selfEl.GetString() ?? string.Empty) : string.Empty;
+                bool inVoiceChannel = TryGetJsonBool(root, "inVoiceChannel");
+                string channelName = TryGetJsonString(root, "channelName") ?? string.Empty;
+                string selfName = TryGetJsonString(root, "selfName") ?? string.Empty;
 
                 var tracks = new List<CommTrackDto>();
                 if (root.TryGetProperty("tracks", out JsonElement tracksEl) && tracksEl.ValueKind == JsonValueKind.Array)
                 {
                     foreach (JsonElement t in tracksEl.EnumerateArray())
                     {
-                        ushort slot = t.TryGetProperty("trackSlot", out JsonElement slotEl) ? (ushort)slotEl.GetInt32() : (ushort)0;
-                        string trackId = t.TryGetProperty("trackId", out JsonElement tidEl) ? (tidEl.GetString() ?? string.Empty) : string.Empty;
-                        int sr = t.TryGetProperty("sampleRate", out JsonElement srEl) ? srEl.GetInt32() : 48000;
-                        string spId = t.TryGetProperty("speakerId", out JsonElement spIdEl) ? (spIdEl.GetString() ?? trackId) : trackId;
-                        string name = t.TryGetProperty("displayName", out JsonElement nameEl) ? (nameEl.GetString() ?? "Speaker") : "Speaker";
-                        string avatar = t.TryGetProperty("avatarUrl", out JsonElement avEl) ? (avEl.GetString() ?? string.Empty) : string.Empty;
-                        bool speaking = t.TryGetProperty("isSpeaking", out JsonElement spkEl) && spkEl.GetBoolean();
-
-                        if (slot > 0 && !string.IsNullOrEmpty(trackId))
+                        if (tracks.Count >= MaxTracksPerState)
                         {
-                            tracks.Add(new CommTrackDto(slot, trackId, sr, spId, name, avatar, speaking));
+                            break;
                         }
+                        if (t.ValueKind != JsonValueKind.Object)
+                        {
+                            continue;
+                        }
+
+                        if (!TryGetJsonInt32(t, "trackSlot", out int slotRaw) || slotRaw is < 1 or > ushort.MaxValue)
+                        {
+                            continue;
+                        }
+
+                        ushort slot = (ushort)slotRaw;
+                        string trackId = TryGetJsonString(t, "trackId") ?? string.Empty;
+                        if (string.IsNullOrEmpty(trackId))
+                        {
+                            continue;
+                        }
+
+                        int sr = TryGetJsonInt32(t, "sampleRate", out int srRaw) && srRaw is >= 8000 and <= 384000
+                            ? srRaw
+                            : 48000;
+                        string spId = TryGetJsonString(t, "speakerId") ?? trackId;
+                        string name = TryGetJsonString(t, "displayName") ?? "Speaker";
+                        string avatar = SanitizeAvatarUrl(TryGetJsonString(t, "avatarUrl"));
+                        bool speaking = TryGetJsonBool(t, "isSpeaking");
+
+                        tracks.Add(new CommTrackDto(slot, trackId, sr, spId, name, avatar, speaking));
                     }
                 }
 
@@ -418,11 +824,20 @@ public sealed class CommWebSocketServer : IDisposable
                 {
                     foreach (JsonElement p in partEl.EnumerateArray())
                     {
-                        string id = p.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? string.Empty) : string.Empty;
-                        string name = p.TryGetProperty("name", out JsonElement pNameEl) ? (pNameEl.GetString() ?? string.Empty) : string.Empty;
-                        string avatar = p.TryGetProperty("avatarUrl", out JsonElement pAvEl) ? (pAvEl.GetString() ?? string.Empty) : string.Empty;
-                        bool isSelf = p.TryGetProperty("isSelf", out JsonElement pSelfEl) && pSelfEl.GetBoolean();
-                        bool isSpeaking = p.TryGetProperty("isSpeaking", out JsonElement pSpkEl) && pSpkEl.GetBoolean();
+                        if (participants.Count >= MaxParticipantsPerState)
+                        {
+                            break;
+                        }
+                        if (p.ValueKind != JsonValueKind.Object)
+                        {
+                            continue;
+                        }
+
+                        string id = TryGetJsonString(p, "id") ?? string.Empty;
+                        string name = TryGetJsonString(p, "name") ?? string.Empty;
+                        string avatar = SanitizeAvatarUrl(TryGetJsonString(p, "avatarUrl"));
+                        bool isSelf = TryGetJsonBool(p, "isSelf");
+                        bool isSpeaking = TryGetJsonBool(p, "isSpeaking");
 
                         if (!string.IsNullOrEmpty(name))
                         {
@@ -450,6 +865,8 @@ public sealed class CommWebSocketServer : IDisposable
 
     public void Dispose()
     {
+        TcpListener? listenerToStop;
+        CancellationTokenSource? ctsToCancel;
         lock (_lifecycleLock)
         {
             if (_disposed)
@@ -457,35 +874,70 @@ public sealed class CommWebSocketServer : IDisposable
                 return;
             }
             _disposed = true;
+            listenerToStop = _listener;
+            ctsToCancel = _cts;
+            _listener = null;
+            _cts = null;
         }
 
-        byte[] restoreBytes = Encoding.UTF8.GetBytes("{\"type\":\"passthrough_restore\",\"enabled\":true}");
-        foreach (ClientSession s in _sessions.Values)
-        {
-            try
-            {
-                if (s.WebSocket.State == WebSocketState.Open)
-                {
-                    s.WebSocket.SendAsync(restoreBytes, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None)
-                        .Wait(250);
-                    s.WebSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Server closing", CancellationToken.None)
-                        .Wait(250);
-                }
-            }
-            catch
-            {
-                // Ignore best-effort shutdown restore.
-            }
+        // 1. Stop accepting new TCP connections first without aborting existing WebSockets.
+        try { listenerToStop?.Stop(); } catch { }
 
+        ClientSession[] activeSessions = [.. _sessions.Values];
+        _sessions.Clear();
+
+        // 2. Best-effort graceful passthrough_restore + CloseOutputAsync BEFORE cancelling ReceiveAsync's _cts,
+        //    because cancelling ReceiveAsync immediately aborts ManagedWebSocket and tears down sockets.
+        if (activeSessions.Length > 0)
+        {
+            Parallel.ForEach(activeSessions, s =>
+            {
+                try
+                {
+                    if (s.WebSocket.State == WebSocketState.Open && s.SendLock.Wait(200))
+                    {
+                        try
+                        {
+                            if (s.WebSocket.State == WebSocketState.Open)
+                            {
+                                using var opCts = new CancellationTokenSource(250);
+                                Task sendTask = s.WebSocket.SendAsync(
+                                    PassthroughRestorePayload,
+                                    WebSocketMessageType.Text,
+                                    endOfMessage: true,
+                                    opCts.Token);
+                                if (sendTask.Wait(250) && sendTask.IsCompletedSuccessfully)
+                                {
+                                    using var closeCts = new CancellationTokenSource(200);
+                                    s.WebSocket.CloseOutputAsync(
+                                        WebSocketCloseStatus.NormalClosure,
+                                        "Server closing",
+                                        closeCts.Token).Wait(200);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            try { s.SendLock.Release(); } catch { }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore best-effort shutdown restore.
+                }
+            });
+        }
+
+        // 3. Now cancel background accept/receive loops and dispose underlying sockets.
+        try { ctsToCancel?.Cancel(); } catch { }
+
+        foreach (ClientSession s in activeSessions)
+        {
             try { s.WebSocket.Dispose(); } catch { }
             try { s.TcpClient.Dispose(); } catch { }
         }
-        _sessions.Clear();
 
-        try { _cts?.Cancel(); } catch { }
-        try { _listener?.Stop(); } catch { }
-        _listener = null;
-        _cts?.Dispose();
-        _cts = null;
+        ctsToCancel?.Dispose();
     }
 }

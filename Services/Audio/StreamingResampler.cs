@@ -169,10 +169,10 @@ public sealed class StreamingResampler
     public int Process(ReadOnlySpan<float> input, Span<float> output)
     {
         Process(input, output, out int consumed, out int written);
-        if (consumed < input.Length)
+        if (consumed < input.Length || (!IsIdentity && _phase < _bufferedSamples))
         {
             throw new ArgumentException(
-                $"Output buffer too small: consumed {consumed}/{input.Length} input samples.",
+                $"Output buffer too small: consumed {consumed}/{input.Length} input samples (buffered={_bufferedSamples}).",
                 nameof(output));
         }
 
@@ -192,6 +192,11 @@ public sealed class StreamingResampler
         inputConsumed = 0;
         outputWritten = 0;
 
+        if (output.IsEmpty)
+        {
+            return;
+        }
+
         if (IsIdentity)
         {
             int copyLen = Math.Min(input.Length, output.Length);
@@ -204,7 +209,7 @@ public sealed class StreamingResampler
             return;
         }
 
-        while (true)
+        while (outputWritten < output.Length)
         {
             int inputRemaining = input.Length - inputConsumed;
             int freeInWork = MaxWorkChunk - _bufferedSamples;
@@ -218,7 +223,7 @@ public sealed class StreamingResampler
                 inputConsumed += take;
             }
 
-            if (_bufferedSamples == 0 || outputWritten >= output.Length)
+            if (_bufferedSamples == 0)
             {
                 break;
             }

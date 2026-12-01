@@ -30,99 +30,106 @@ public partial class App : Application
         base.OnStartup(e);
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-        if (IsSelfTestRequested(e.Args))
+        try
         {
-            int exitCode = await SelfTestRunner.RunAsync(e.Args);
-            Shutdown(exitCode);
-            return;
-        }
-
-        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
-        if (!createdNew)
-        {
-            try
+            if (IsSelfTestRequested(e.Args))
             {
-                using EventWaitHandle existingEvent = EventWaitHandle.OpenExisting(SingleInstanceActivateEventName);
-                existingEvent.Set();
-            }
-            catch
-            {
-                // Ignore if primary instance is still tearing down or starting up.
+                int exitCode = await SelfTestRunner.RunAsync(e.Args);
+                Shutdown(exitCode);
+                return;
             }
 
-            try
+            _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+            if (!createdNew)
             {
-                _singleInstanceMutex.Dispose();
-            }
-            catch
-            {
-                // Ignore cleanup failure.
-            }
-            _singleInstanceMutex = null;
-            Shutdown(0);
-            return;
-        }
-
-        _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, SingleInstanceActivateEventName);
-        _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
-            _activateEvent,
-            static (state, timedOut) =>
-            {
-                if (!timedOut && state is App app && !app._isExiting)
+                try
                 {
-                    app.Dispatcher.BeginInvoke(app.ShowMainWindow);
+                    using EventWaitHandle existingEvent = EventWaitHandle.OpenExisting(SingleInstanceActivateEventName);
+                    existingEvent.Set();
                 }
-            },
-            this,
-            Timeout.Infinite,
-            executeOnlyOnce: false);
+                catch
+                {
+                    // Ignore if primary instance is still tearing down or starting up.
+                }
 
-        _controller = new VoiceLockController();
-        AppStrings.Current.SetLanguage(_controller.Settings.Language);
-        DwmBackdropHelper.ApplyThemePreference(_controller.Settings.ThemePreference);
-        AppStrings.Current.LanguageChanged += OnLanguageChanged;
-
-        _viewModel = new MainViewModel(_controller);
-        _trayIconService = new TrayIconService();
-
-        _trayIconService.ShowWindowRequested += (_, _) => Dispatcher.BeginInvoke(ShowMainWindow);
-        _trayIconService.TogglePipelineRequested += (_, _) => Dispatcher.BeginInvoke(() =>
-        {
-            if (_viewModel is not null && _viewModel.TogglePipelineCommand.CanExecute(null))
-            {
-                _viewModel.TogglePipelineCommand.Execute(null);
+                try
+                {
+                    _singleInstanceMutex.Dispose();
+                }
+                catch
+                {
+                    // Ignore cleanup failure.
+                }
+                _singleInstanceMutex = null;
+                Shutdown(0);
+                return;
             }
-        });
-        _trayIconService.ExitRequested += (_, _) => Dispatcher.BeginInvoke(ExitApplication);
 
-        _viewModel.ShowWindowRequested += (_, _) => ShowMainWindow();
-        _viewModel.ExitRequested += (_, _) => ExitApplication();
-        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, SingleInstanceActivateEventName);
+            _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+                _activateEvent,
+                static (state, timedOut) =>
+                {
+                    if (!timedOut && state is App app && !app._isExiting)
+                    {
+                        app.Dispatcher.BeginInvoke(app.ShowMainWindow);
+                    }
+                },
+                this,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
 
-        _mainWindow = new MainWindow
-        {
-            DataContext = _viewModel
-        };
-        _mainWindow.Closing += OnMainWindowClosing;
+            _controller = new VoiceLockController();
+            AppStrings.Current.SetLanguage(_controller.Settings.Language);
+            DwmBackdropHelper.ApplyThemePreference(_controller.Settings.ThemePreference);
+            AppStrings.Current.LanguageChanged += OnLanguageChanged;
 
-        MainWindow = _mainWindow;
-        bool startMinimized = HasArgument(e.Args, "--minimized");
-        if (startMinimized && _viewModel.MinimizeToTrayEnabled)
-        {
-            // Keep hidden in tray on Windows logon autostart when minimize-to-tray is enabled.
-        }
-        else
-        {
-            if (startMinimized)
+            _viewModel = new MainViewModel(_controller);
+            _trayIconService = new TrayIconService();
+
+            _trayIconService.ShowWindowRequested += (_, _) => Dispatcher.BeginInvoke(ShowMainWindow);
+            _trayIconService.TogglePipelineRequested += (_, _) => Dispatcher.BeginInvoke(() =>
             {
-                _mainWindow.WindowState = WindowState.Minimized;
+                if (_viewModel is not null && _viewModel.TogglePipelineCommand.CanExecute(null))
+                {
+                    _viewModel.TogglePipelineCommand.Execute(null);
+                }
+            });
+            _trayIconService.ExitRequested += (_, _) => Dispatcher.BeginInvoke(() => ExitApplication());
+
+            _viewModel.ShowWindowRequested += (_, _) => ShowMainWindow();
+            _viewModel.ExitRequested += (_, _) => ExitApplication();
+            _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+
+            _mainWindow = new MainWindow
+            {
+                DataContext = _viewModel
+            };
+            _mainWindow.Closing += OnMainWindowClosing;
+
+            MainWindow = _mainWindow;
+            bool startMinimized = HasArgument(e.Args, "--minimized");
+            if (startMinimized && _viewModel.MinimizeToTrayEnabled)
+            {
+                // Keep hidden in tray on Windows logon autostart when minimize-to-tray is enabled.
             }
-            _mainWindow.Show();
+            else
+            {
+                if (startMinimized)
+                {
+                    _mainWindow.WindowState = WindowState.Minimized;
+                }
+                _mainWindow.Show();
+            }
+
+            _trayIconService.UpdateStatus(_viewModel.StatusBadgeText, _viewModel.IsPipelineRunning);
+
+            await _viewModel.InitializeAsync(restorePipelineState: true);
         }
-
-        _trayIconService.UpdateStatus(_viewModel.StatusBadgeText, _viewModel.IsPipelineRunning);
-
-        await _viewModel.InitializeAsync(restorePipelineState: true);
+        catch
+        {
+            Shutdown(1);
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -174,7 +181,7 @@ public partial class App : Application
 
         if (!_isExiting)
         {
-            ExitApplication();
+            ExitApplication(fromWindowClosing: true);
         }
     }
 
@@ -185,12 +192,13 @@ public partial class App : Application
             return;
         }
 
+        bool wasMinimized = _mainWindow.WindowState == WindowState.Minimized;
         if (!_mainWindow.IsVisible)
         {
             _mainWindow.Show();
         }
 
-        if (_mainWindow.WindowState == WindowState.Minimized)
+        if (wasMinimized)
         {
             _mainWindow.WindowState = WindowState.Normal;
         }
@@ -198,7 +206,7 @@ public partial class App : Application
         IntPtr hwnd = new WindowInteropHelper(_mainWindow).Handle;
         if (hwnd != IntPtr.Zero)
         {
-            NativeMethods.ShowWindow(hwnd, NativeMethods.SwRestore);
+            NativeMethods.ShowWindow(hwnd, wasMinimized ? NativeMethods.SwRestore : NativeMethods.SwShow);
             NativeMethods.SetForegroundWindow(hwnd);
         }
 
@@ -212,7 +220,7 @@ public partial class App : Application
         _mainWindow.Focus();
     }
 
-    private void ExitApplication()
+    private void ExitApplication(bool fromWindowClosing = false)
     {
         if (_isExiting)
         {
@@ -221,7 +229,7 @@ public partial class App : Application
 
         _isExiting = true;
 
-        if (_mainWindow is not null)
+        if (!fromWindowClosing && _mainWindow is not null)
         {
             _mainWindow.Closing -= OnMainWindowClosing;
             _mainWindow.Close();
@@ -287,6 +295,7 @@ public partial class App : Application
 
     private static class NativeMethods
     {
+        public const int SwShow = 5;
         public const int SwRestore = 9;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]

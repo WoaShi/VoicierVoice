@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -55,8 +56,8 @@ HTTP_MODELS = [
     },
 ]
 
-# Optional fallback conda python that has `onnx` + `onnxruntime-gpu` installed locally
-CUDA_ENV_PYTHON = Path(r"D:\Software\anaconda3\envs\fc\python.exe")
+# Optional fallback python that has `onnx` + `onnxruntime-gpu` installed locally (override via env var).
+CUDA_ENV_PYTHON = Path(os.environ.get("VOICIERVOICE_CUDA_PYTHON", "")) if os.environ.get("VOICIERVOICE_CUDA_PYTHON") else None
 
 
 def log(msg: str) -> None:
@@ -82,7 +83,13 @@ def download_models(force: bool = False) -> dict[str, dict[str, Any]]:
         if force or not dest.exists() or dest.stat().st_size == 0:
             log(f"[download] HF {VOXLOCK_REPO}/{remote_path} -> {dest.relative_to(ROOT)}")
             cached = Path(hf_hub_download(repo_id=VOXLOCK_REPO, filename=remote_path))
-            dest.write_bytes(cached.read_bytes())
+            part = dest.with_suffix(dest.suffix + ".part")
+            try:
+                shutil.copyfile(cached, part)
+                os.replace(part, dest)
+            finally:
+                if part.exists():
+                    part.unlink(missing_ok=True)
         else:
             log(f"[skip] exists: {dest.relative_to(ROOT)}")
         sources[str(dest.relative_to(ROOT)).replace("\\", "/")] = {
@@ -95,12 +102,18 @@ def download_models(force: bool = False) -> dict[str, dict[str, Any]]:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if force or not dest.exists() or dest.stat().st_size == 0:
             log(f"[download] {item['url']} -> {dest.relative_to(ROOT)}")
-            with requests.get(item["url"], stream=True, timeout=60) as r:
-                r.raise_for_status()
-                with dest.open("wb") as f:
-                    for chunk in r.iter_content(chunk_size=1024 * 1024):
-                        if chunk:
-                            f.write(chunk)
+            part = dest.with_suffix(dest.suffix + ".part")
+            try:
+                with requests.get(item["url"], stream=True, timeout=60) as r:
+                    r.raise_for_status()
+                    with part.open("wb") as f:
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                os.replace(part, dest)
+            finally:
+                if part.exists():
+                    part.unlink(missing_ok=True)
         else:
             log(f"[skip] exists: {dest.relative_to(ROOT)}")
         sources[str(dest.relative_to(ROOT)).replace("\\", "/")] = {
@@ -306,16 +319,20 @@ def known_audio_params(rel_path: str, custom_meta: dict[str, str]) -> dict[str, 
     """Attach verified audio DSP parameters from model metadata or official model source."""
     p = rel_path.lower()
     if "gtcrn" in p:
+        sr = int(custom_meta.get("sample_rate", 16000))
+        n_fft = int(custom_meta.get("n_fft", 512))
+        hop = int(custom_meta.get("hop_length", 256))
+        win = int(custom_meta.get("window_length", n_fft))
         return {
-            "sample_rate": int(custom_meta.get("sample_rate", 16000)),
-            "n_fft": int(custom_meta.get("n_fft", 512)),
-            "hop_length": int(custom_meta.get("hop_length", 256)),
-            "window_length": int(custom_meta.get("window_length", 512)),
+            "sample_rate": sr,
+            "n_fft": n_fft,
+            "hop_length": hop,
+            "window_length": win,
             "window_type": custom_meta.get("window_type", "hann_sqrt"),
-            "freq_bins": 257,
+            "freq_bins": n_fft // 2 + 1,
             "domain": "stft_complex_frame",
-            "frame_duration_ms": 16.0,
-            "window_duration_ms": 32.0,
+            "frame_duration_ms": round(hop * 1000.0 / sr, 3),
+            "window_duration_ms": round(win * 1000.0 / sr, 3),
         }
     if "silero_vad" in p:
         return {
@@ -417,11 +434,11 @@ def inspect_all(sources: dict[str, dict[str, Any]] | None = None) -> dict[str, A
 
 def run_secondary_env_probe() -> dict[str, Any] | None:
     """If primary python lacks `onnx` or `CUDAExecutionProvider`, probe CUDA_ENV_PYTHON cleanly."""
-    if not CUDA_ENV_PYTHON.exists():
+    if CUDA_ENV_PYTHON is None or not CUDA_ENV_PYTHON.exists():
         return None
     env = os.environ.copy()
     env["PYTHONNOUSERSITE"] = "1"
-    cmd = [str(CUDA_ENV_PYTHON), str(Path(__file__).resolve()), "--inspect-only", "--json-out", "-"]
+    cmd = [str(CUDA_ENV_PYTHON), str(Path(__file__).resolve()), "--inspect-only", "--no-secondary-probe", "--json-out", "-"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         return {"ok": False, "returncode": proc.returncode, "stderr": proc.stderr[-2000:]}
@@ -442,10 +459,22 @@ def main() -> int:
     sources: dict[str, dict[str, Any]] = {}
     if not args.inspect_only:
         sources = download_models(force=args.force_download)
+    else:
+        for remote_path, dest in VOXLOCK_FILES:
+            sources[str(dest.relative_to(ROOT)).replace("\\", "/")] = {
+                "source_repo": f"https://huggingface.co/{VOXLOCK_REPO}",
+                "remote_path": remote_path,
+            }
+        for item in HTTP_MODELS:
+            dest = item["dest"]
+            sources[str(dest.relative_to(ROOT)).replace("\\", "/")] = {
+                "source_repo": item["source"],
+                "download_url": item["url"],
+            }
 
     report = inspect_all(sources=sources)
 
-    if not args.inspect_only and not args.no_secondary_probe:
+    if not args.no_secondary_probe and CUDA_ENV_PYTHON is not None:
         need_onnx = not any(m.get("onnx_protobuf", {}).get("available") for m in report["models"])
         need_cuda = "CUDAExecutionProvider" not in report["available_providers"]
         if (need_onnx or need_cuda) and Path(sys.executable).resolve() != CUDA_ENV_PYTHON.resolve():

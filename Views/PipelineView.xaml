@@ -586,7 +586,7 @@
                               IsChecked="{Binding VoxLockEnabled, Mode=TwoWay}" />
                 </Grid>
 
-                <Grid Margin="0,12,0,0" IsEnabled="{Binding VoxLockEnabled}">
+                <Grid Margin="0,12,0,0" IsEnabled="{Binding CanToggleLowLatency}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />

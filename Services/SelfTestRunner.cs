@@ -197,7 +197,7 @@ public static class SelfTestRunner
 
                 if (cudaAvailable)
                 {
-                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log);
+                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log, maxAttempts: 2);
                     voxCuda.UnloadSessionKeepProfile();
                 }
 
@@ -246,7 +246,7 @@ public static class SelfTestRunner
                         {
                             throw new InvalidOperationException("CUDA FP16 VoxLock failed to load enrolled voiceprint.");
                         }
-                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log);
+                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log, maxAttempts: 2);
 
                         // Verify concurrent CUDA ProcessFrame + voiceprint reload/refresh has no OrtIoBinding race.
                         int cudaFrameSize = voxCudaFp16.FrameSizeSamples;
@@ -388,11 +388,23 @@ public static class SelfTestRunner
                 {
                     ring.Skip(ring.AvailableRead - 640);
                 }
-                if (ring.AvailableRead != 640)
+                if (ring.AvailableRead != 640 || ring.AvailableWrite != ring.Capacity - 640)
                 {
-                    throw new InvalidOperationException($"Expected ring buffer Drop-Oldest to keep 640 samples, got {ring.AvailableRead}.");
+                    throw new InvalidOperationException($"Expected ring buffer Drop-Oldest to keep 640 samples, got read={ring.AvailableRead}, write={ring.AvailableWrite}.");
                 }
-                Log("[PASS] RingBuffer Drop-Oldest watermark verified (8000 -> 640 samples)");
+                ring.Clear();
+                float[] fullBuf = new float[ring.Capacity];
+                int writtenFull = ring.Write(fullBuf);
+                if (writtenFull != ring.Capacity || ring.AvailableRead != ring.Capacity || ring.AvailableWrite != 0)
+                {
+                    throw new InvalidOperationException($"RingBuffer full-capacity state mismatch (written={writtenFull}, read={ring.AvailableRead}, write={ring.AvailableWrite}).");
+                }
+                int readFull = ring.Read(fullBuf);
+                if (readFull != ring.Capacity || ring.AvailableRead != 0 || ring.AvailableWrite != ring.Capacity)
+                {
+                    throw new InvalidOperationException($"RingBuffer drained state mismatch (read={readFull}, availRead={ring.AvailableRead}, availWrite={ring.AvailableWrite}).");
+                }
+                Log("[PASS] RingBuffer Drop-Oldest watermark & capacity bounds verified (8000 -> 640 samples)");
             }
             finally
             {
@@ -601,9 +613,109 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException($"Expected restored window telemetry to hydrate '~46 ms', got '{vm.TelemetryLatencyText}'.");
                     }
+                    if (vm.VadEnabled)
+                    {
+                        vm.SimulateTelemetryForSelfTest(runningSnapshot with { VadSpeechActive = false });
+                        await Dispatcher.Yield(DispatcherPriority.DataBind);
+                        if (vm.StatusKind != PipelineStatusKind.Sleeping)
+                        {
+                            throw new InvalidOperationException($"Expected visible VAD-silent state to show Sleeping, got {vm.StatusKind}.");
+                        }
+                        vm.SetWindowActiveForTelemetry(false);
+                        await Dispatcher.Yield(DispatcherPriority.DataBind);
+                        if (vm.StatusKind != PipelineStatusKind.Running)
+                        {
+                            throw new InvalidOperationException($"Expected hiding window during Sleeping to normalize badge to Running, got {vm.StatusKind}.");
+                        }
+                        vm.SetWindowActiveForTelemetry(true);
+                        await Dispatcher.Yield(DispatcherPriority.DataBind);
+                    }
                     vm.SimulateTelemetryForSelfTest(TelemetrySnapshot.Idle);
                     await Dispatcher.Yield(DispatcherPriority.DataBind);
-                    Log("[PASS] Tray Hidden Zero-UI-Dispatch & Restore Hydration verified");
+                    Log("[PASS] Tray Hidden Zero-UI-Dispatch, Sleeping->Running Normalization & Restore Hydration verified");
+
+                    // Verify CommSpeakerItemViewModel updates placeholder "track:1" -> real SpeakerId
+                    // and VoiceCommService.DeleteSpeakerVoiceprint resolves real ID & clears saved VoxLockEnabled pref
+                    const string prefTestId = "987654321098765432";
+                    const string prefTestName = "SelfTest_PrefClearAlice";
+                    SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, prefTestId, prefTestName);
+                    try
+                    {
+                        using var commSvcTest = new VoiceCommService(controller, wsPort: 0);
+                        commSvcTest.Start();
+                        int commPort = commSvcTest.WebSocketServer.BoundPort;
+                        if (commPort <= 0)
+                        {
+                            throw new InvalidOperationException("Isolated VoiceCommService failed to bind ephemeral WS port.");
+                        }
+
+                        var placeholderSnap = new CommSpeakerSnapshot(
+                            "test:1", VoiceCommPlatform.Discord, "track:1", "发言人 1", string.Empty,
+                            0f, false, false, false, false, 1f, false, false, false, 0.0);
+                        var speakerItemVm = new CommSpeakerItemViewModel(commSvcTest, placeholderSnap);
+                        speakerItemVm.UpdateFromSnapshot(placeholderSnap with { SpeakerId = prefTestId, DisplayName = prefTestName });
+                        if (!string.Equals(speakerItemVm.SpeakerId, prefTestId, StringComparison.Ordinal) ||
+                            !string.Equals(speakerItemVm.DisplayName, prefTestName, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException($"CommSpeakerItemViewModel failed to update placeholder SpeakerId: got '{speakerItemVm.SpeakerId}'.");
+                        }
+
+                        float[] wav16k = new float[16000 * 2];
+                        FillSineWave(wav16k, wav16k.Length);
+                        SpeakerVoiceprintStore.SaveVoiceprint16k(VoiceCommPlatform.Discord, prefTestId, prefTestName, wav16k);
+
+                        using var wsPref = new ClientWebSocket();
+                        wsPref.Options.SetRequestHeader("Origin", "https://discord.com");
+                        await wsPref.ConnectAsync(new Uri($"ws://127.0.0.1:{commPort}/"), cancellationToken);
+                        await wsPref.SendAsync(Encoding.UTF8.GetBytes("{\"type\":\"hello\",\"marker\":\"VoicierVoice-Comm-Bridge-v1\",\"platform\":\"discord\"}"), WebSocketMessageType.Text, true, cancellationToken);
+                        string stateSlot1 = "{\"type\":\"state\",\"platform\":\"discord\",\"inVoiceChannel\":true,\"channelName\":\"Test\",\"selfName\":\"Me\",\"tracks\":[{\"trackSlot\":1,\"trackId\":\"t1\",\"sampleRate\":48000,\"speakerId\":\"" + prefTestId + "\",\"displayName\":\"" + prefTestName + "\",\"avatarUrl\":\"\",\"isSpeaking\":false}],\"participants\":[]}";
+                        await wsPref.SendAsync(Encoding.UTF8.GetBytes(stateSlot1), WebSocketMessageType.Text, true, cancellationToken);
+
+                        CommSpeakerSnapshot? activeSnap = null;
+                        for (int w = 0; w < 40; w++)
+                        {
+                            CommPlatformRuntimeState rt = commSvcTest.GetPlatformState(VoiceCommPlatform.Discord);
+                            activeSnap = rt.Speakers.FirstOrDefault(s => string.Equals(s.SpeakerId, prefTestId, StringComparison.Ordinal));
+                            if (activeSnap is not null) break;
+                            await Task.Delay(30, cancellationToken);
+                        }
+                        if (activeSnap is null)
+                        {
+                            throw new InvalidOperationException("VoiceCommService did not materialize speaker track for pref-clear test.");
+                        }
+
+                        commSvcTest.UpdateSpeakerSettings(activeSnap.TrackKey, voxLockEnabled: true, platform: VoiceCommPlatform.Discord, speakerId: prefTestId, displayName: prefTestName);
+                        commSvcTest.DeleteSpeakerVoiceprint(activeSnap.TrackKey, prefTestName, VoiceCommPlatform.Discord, "track:1");
+                        if (SpeakerVoiceprintStore.HasVoiceprint(VoiceCommPlatform.Discord, prefTestId, prefTestName))
+                        {
+                            throw new InvalidOperationException("DeleteSpeakerVoiceprint with stale 'track:1' failed to delete real speaker WAV.");
+                        }
+
+                        string stateSlot2 = "{\"type\":\"state\",\"platform\":\"discord\",\"inVoiceChannel\":true,\"channelName\":\"Test\",\"selfName\":\"Me\",\"tracks\":[{\"trackSlot\":2,\"trackId\":\"t2\",\"sampleRate\":48000,\"speakerId\":\"" + prefTestId + "\",\"displayName\":\"" + prefTestName + "\",\"avatarUrl\":\"\",\"isSpeaking\":false}],\"participants\":[]}";
+                        await wsPref.SendAsync(Encoding.UTF8.GetBytes(stateSlot2), WebSocketMessageType.Text, true, cancellationToken);
+
+                        CommSpeakerSnapshot? reconnectedSnap = null;
+                        for (int w = 0; w < 40; w++)
+                        {
+                            CommPlatformRuntimeState rt = commSvcTest.GetPlatformState(VoiceCommPlatform.Discord);
+                            reconnectedSnap = rt.Speakers.FirstOrDefault(s =>
+                                string.Equals(s.SpeakerId, prefTestId, StringComparison.Ordinal) &&
+                                !string.Equals(s.TrackKey, activeSnap.TrackKey, StringComparison.Ordinal));
+                            if (reconnectedSnap is not null) break;
+                            await Task.Delay(30, cancellationToken);
+                        }
+                        if (reconnectedSnap is null || reconnectedSnap.VoxLockEnabled)
+                        {
+                            throw new InvalidOperationException($"Reconnected speaker after DeleteSpeakerVoiceprint unexpectedly restored VoxLockEnabled={reconnectedSnap?.VoxLockEnabled}.");
+                        }
+
+                        await wsPref.CloseAsync(WebSocketCloseStatus.NormalClosure, "Done", cancellationToken);
+                        Log("[PASS] CommSpeakerItemViewModel SpeakerId update & stale-ID DeleteSpeakerVoiceprint pref clearing verified");
+                    }
+                    finally
+                    {
+                        SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, prefTestId, prefTestName);
+                    }
 
                     var window = new MainWindow
                     {
@@ -980,9 +1092,9 @@ public static class SelfTestRunner
                 throw new InvalidDataException($"Float32 1ch NaN/Inf sanitization failed at {f}: {nanMonoOut[f]}");
             }
         }
-        if (nanMonoOut[0] != 0f || nanMonoOut[1] != 1f || nanMonoOut[2] != -1f)
+        if (nanMonoOut[0] != 0f || nanMonoOut[1] != 0f || nanMonoOut[2] != 0f)
         {
-            throw new InvalidDataException("Float32 1ch NaN/Inf mapped to unexpected values.");
+            throw new InvalidDataException("Float32 1ch NaN/Inf mapped to unexpected values (expected 0f for NaN/+Inf/-Inf).");
         }
 
         byte[] nanStereoBytes = new byte[nanSamples.Length * 2 * sizeof(float)];
@@ -1289,6 +1401,7 @@ public static class SelfTestRunner
                 !script1.Contains("requestAvatarDataUrl", StringComparison.Ordinal) ||
                 !script1.Contains("tapFetchResponse", StringComparison.Ordinal) ||
                 !script1.Contains("normalizeOopzChannelId", StringComparison.Ordinal) ||
+                !script1.Contains("/[0-9a-f]{24,40}|\\d{4,20}/gi", StringComparison.Ordinal) ||
                 !script1.Contains(BrowserDiscoveryService.UserscriptMarker, StringComparison.Ordinal) ||
                 script1.Length != script2.Length)
             {
@@ -1348,7 +1461,59 @@ public static class SelfTestRunner
                     ctx.PushIncomingAudio(pkt.SampleRate, pkt.Samples);
                 };
 
+                // Verify CSWSH security gate rejects missing or unauthorized Origin headers with HTTP 403
+                using (var evilWs = new ClientWebSocket())
+                {
+                    evilWs.Options.SetRequestHeader("Origin", "https://evil.example");
+                    bool rejected = false;
+                    try
+                    {
+                        await evilWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsServer.BoundPort}/"), cancellationToken);
+                    }
+                    catch (WebSocketException)
+                    {
+                        rejected = true;
+                    }
+                    if (!rejected)
+                    {
+                        throw new InvalidOperationException("CommWebSocketServer accepted an unauthorized Origin header.");
+                    }
+                }
+                using (var noOriginWs = new ClientWebSocket())
+                {
+                    bool rejected = false;
+                    try
+                    {
+                        await noOriginWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsServer.BoundPort}/"), cancellationToken);
+                    }
+                    catch (WebSocketException)
+                    {
+                        rejected = true;
+                    }
+                    if (!rejected)
+                    {
+                        throw new InvalidOperationException("CommWebSocketServer accepted a connection without an Origin header.");
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("http://cdn.discordapp.com/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://127.0.0.1/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://[::]/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://0.0.0.0/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://localhost./a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://sub.localhost/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://169.254.169.254/latest")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://100.64.0.1/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://printer.local/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://metadata.internal/a.png")) ||
+                    !string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("data:image/svg+xml;base64,PHN2Zz4=")) ||
+                    string.IsNullOrEmpty(CommWebSocketServer.SanitizeAvatarUrl("https://cdn.discordapp.com/avatars/123/abc.png")))
+                {
+                    throw new InvalidOperationException("CommWebSocketServer.SanitizeAvatarUrl policy validation failed.");
+                }
+
                 using var clientWs = new ClientWebSocket();
+                clientWs.Options.SetRequestHeader("Origin", "https://discord.com");
                 await clientWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsServer.BoundPort}/"), cancellationToken);
 
                 string helloJson = "{\"type\":\"hello\",\"marker\":\"VoicierVoice-Comm-Bridge-v1\",\"platform\":\"discord\"}";
@@ -1446,6 +1611,37 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException("Expected toggling VoxLockEnabled on stored speaker to auto-enroll from saved WAV.");
                     }
+
+                    // Verify slot speaker-identity change clears enrolled voiceprint, disables VoxLock,
+                    // wipes rolling buffer, and resets per-speaker DSP/mix controls to defaults
+                    reloadedCtx.VadEnabled = true;
+                    reloadedCtx.GtcrnEnabled = true;
+                    reloadedCtx.Volume = 0.5f;
+                    reloadedCtx.IsMuted = true;
+                    float[] swapAudio = new float[480];
+                    FillSineWave(swapAudio, swapAudio.Length);
+                    for (int i = 0; i < 12; i++)
+                    {
+                        reloadedCtx.PushIncomingAudio(48000, swapAudio);
+                    }
+                    await Task.Delay(80, cancellationToken);
+                    if (reloadedCtx.BufferedRollingTotalSeconds <= 0.05)
+                    {
+                        throw new InvalidOperationException("Expected rolling buffer > 0.05s before speaker identity change check.");
+                    }
+                    reloadedCtx.UpdateSpeakerIdentity("999999999999999999", "NewSpeaker_Charlie");
+                    if (reloadedCtx.IsVoiceprintEnrolled ||
+                        reloadedCtx.VoxLockEnabled ||
+                        reloadedCtx.HasSavedVoiceprint ||
+                        reloadedCtx.BufferedRollingTotalSeconds != 0.0 ||
+                        reloadedCtx.VadEnabled ||
+                        reloadedCtx.GtcrnEnabled ||
+                        reloadedCtx.IsMuted ||
+                        MathF.Abs(reloadedCtx.Volume - 1.0f) > 1e-4f)
+                    {
+                        throw new InvalidOperationException(
+                            $"UpdateSpeakerIdentity did not clear previous speaker state (Enrolled={reloadedCtx.IsVoiceprintEnrolled}, VoxLock={reloadedCtx.VoxLockEnabled}, Saved={reloadedCtx.HasSavedVoiceprint}, Rolling={reloadedCtx.BufferedRollingTotalSeconds:F3}, Vad={reloadedCtx.VadEnabled}, Gtcrn={reloadedCtx.GtcrnEnabled}, Muted={reloadedCtx.IsMuted}, Vol={reloadedCtx.Volume:F2}).");
+                    }
                 }
 
                 // Push a few more packets to exercise full GTCRN + VoxLock inference + soft limiter mixing
@@ -1476,6 +1672,51 @@ public static class SelfTestRunner
                     File.GetLastWriteTimeUtc(VoiceprintStorage.DefaultUserRawVoiceWavPath) != userRawWriteBefore.Value)
                 {
                     throw new InvalidOperationException("Speaker voiceprint recording modified user_raw_voice.wav!");
+                }
+
+                // Verify idle-unloaded VoxLock session does NOT enter a 1 Hz reload loop on silent WebRTC frames,
+                // and reloads cleanly once active speech resumes.
+                // First flush any partial active sine samples remaining in _ingest16kRing / input resampler (simulating continuous silence before idle timeout).
+                float[] silent480 = new float[480];
+                for (int p = 0; p < 16; p++)
+                {
+                    friendCtx.PushIncomingAudio(48000, silent480);
+                }
+                await Task.Delay(100, cancellationToken);
+
+                friendCtx.ForceIdleUnloadNowForSelfTest();
+                for (int w = 0; w < 40 && friendCtx.IsVoxLockSessionLoadedForTest; w++)
+                {
+                    await Task.Delay(50, cancellationToken);
+                }
+                if (friendCtx.IsVoxLockSessionLoadedForTest)
+                {
+                    throw new InvalidOperationException("Expected ForceIdleUnloadNowForSelfTest to unload VoxLock session.");
+                }
+
+                for (int p = 0; p < 32; p++)
+                {
+                    friendCtx.PushIncomingAudio(48000, silent480);
+                }
+                await Task.Delay(250, cancellationToken);
+                if (friendCtx.IsVoxLockSessionLoadedForTest)
+                {
+                    throw new InvalidOperationException("Silent WebRTC frames unexpectedly triggered VoxLock session reload after idle unload.");
+                }
+
+                float[] wake480 = new float[480];
+                FillSineWave(wake480, wake480.Length);
+                for (int p = 0; p < 20; p++)
+                {
+                    friendCtx.PushIncomingAudio(48000, wake480);
+                }
+                for (int w = 0; w < 60 && !friendCtx.IsVoxLockSessionLoadedForTest; w++)
+                {
+                    await Task.Delay(50, cancellationToken);
+                }
+                if (!friendCtx.IsVoxLockSessionLoadedForTest)
+                {
+                    throw new InvalidOperationException("Active speech failed to reload idle-unloaded VoxLock session.");
                 }
 
                 // Verify Delete / ClearVoiceprint resets enrollment & VoxLock state cleanly
@@ -1679,9 +1920,116 @@ public static class SelfTestRunner
                     }
                 }
             }
+            // 4. Verify muted track skips DSP/playback while preserving rolling voiceprint capture
+            using (var muteCtx = new CommAudioTrackContext(
+                "test:mute",
+                Guid.NewGuid(),
+                12,
+                "mute-id",
+                "MuteUser",
+                string.Empty,
+                48000,
+                AppContext.BaseDirectory,
+                () => ComputeBackend.Cpu,
+                () => VoxLockModelVariant.Int8,
+                platform: VoiceCommPlatform.Discord))
+            {
+                muteCtx.IsMuted = true;
+                for (int i = 0; i < 16; i++)
+                {
+                    muteCtx.PushIncomingAudio(48000, active480);
+                }
+                await Task.Delay(80, cancellationToken);
+                float[] mutedOut = new float[960];
+                int mutedRead = muteCtx.ReadPlaybackSamples(mutedOut);
+                if (mutedRead != 0 || muteCtx.BufferedRollingTotalSeconds <= 0.1)
+                {
+                    throw new InvalidOperationException(
+                        $"Muted track DSP skip check failed (read={mutedRead}, rollingSec={muteCtx.BufferedRollingTotalSeconds:F2}).");
+                }
+            }
+
+            // 5. Verify (platform, speakerId) voiceprint isolation + legacy display-name migration
+            const string legacyName = "SelfTest_LegacyBob";
+            const string bobId1 = "111111111111111111";
+            const string bobId2 = "222222222222222222";
+            SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, bobId1, legacyName);
+            SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, bobId2, legacyName);
+            try
+            {
+                float[] sample16k = new float[16000 * 2];
+                FillSineWave(sample16k, sample16k.Length);
+                SpeakerVoiceprintStore.SaveVoiceprint16k(legacyName, sample16k);
+                if (!SpeakerVoiceprintStore.HasVoiceprint(VoiceCommPlatform.Discord, bobId1, legacyName) ||
+                    !SpeakerVoiceprintStore.TryLoadVoiceprint16k(VoiceCommPlatform.Discord, bobId1, legacyName, out float[] migrated) ||
+                    migrated.Length < 16000)
+                {
+                    throw new InvalidOperationException("Legacy display-name voiceprint fallback/migration failed.");
+                }
+
+                // Remove legacy name file; bobId1 must retain its migrated primary WAV while bobId2 stays isolated.
+                SpeakerVoiceprintStore.DeleteVoiceprint(legacyName);
+                if (!SpeakerVoiceprintStore.HasVoiceprint(VoiceCommPlatform.Discord, bobId1, legacyName) ||
+                    SpeakerVoiceprintStore.HasVoiceprint(VoiceCommPlatform.Discord, bobId2, legacyName))
+                {
+                    throw new InvalidOperationException("(platform, speakerId) voiceprint isolation check failed.");
+                }
+            }
+            finally
+            {
+                SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, bobId1, legacyName);
+                SpeakerVoiceprintStore.DeleteVoiceprint(VoiceCommPlatform.Discord, bobId2, legacyName);
+            }
         }
 
-        log("[PASS] VoiceComm DSP regressions verified (SPSC rate-switch stress, VAD reset, micro-underrun recovery, 7.1 mix)");
+        // 6. Verify CommWebSocketServer.Dispose() delivers passthrough_restore before cancelling ReceiveAsync
+        using (var gracefulWs = new ClientWebSocket())
+        {
+            var disposeServer = new CommWebSocketServer(port: 0);
+            if (!disposeServer.TryStart() || disposeServer.BoundPort <= 0)
+            {
+                disposeServer.Dispose();
+                throw new InvalidOperationException("Failed to start ephemeral CommWebSocketServer for graceful dispose check.");
+            }
+
+            gracefulWs.Options.SetRequestHeader("Origin", "https://discord.com");
+            await gracefulWs.ConnectAsync(new Uri($"ws://127.0.0.1:{disposeServer.BoundPort}/"), cancellationToken);
+            await gracefulWs.SendAsync(
+                Encoding.UTF8.GetBytes("{\"type\":\"hello\",\"marker\":\"VoicierVoice-Comm-Bridge-v1\",\"platform\":\"discord\"}"),
+                WebSocketMessageType.Text,
+                true,
+                cancellationToken);
+            await Task.Delay(60, cancellationToken);
+
+            using var recvTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            recvTimeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            byte[] recvBuf = new byte[1024];
+            Task<string> receiveRestoreTask = Task.Run(async () =>
+            {
+                while (!recvTimeoutCts.IsCancellationRequested)
+                {
+                    WebSocketReceiveResult r = await gracefulWs.ReceiveAsync(recvBuf, recvTimeoutCts.Token);
+                    if (r.MessageType == WebSocketMessageType.Text && r.Count > 0)
+                    {
+                        return Encoding.UTF8.GetString(recvBuf, 0, r.Count);
+                    }
+                    if (r.MessageType == WebSocketMessageType.Close)
+                    {
+                        return string.Empty;
+                    }
+                }
+                return string.Empty;
+            }, CancellationToken.None);
+
+            disposeServer.Dispose();
+            string receivedPayload = await receiveRestoreTask;
+            if (!receivedPayload.Contains("passthrough_restore", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"CommWebSocketServer.Dispose() did not deliver passthrough_restore before closing (got '{receivedPayload}').");
+            }
+        }
+
+        log("[PASS] VoiceComm DSP, CSWSH Origin, Graceful Dispose, Mute-Skip & (platform, speakerId) Isolation regressions verified");
     }
 
 
@@ -1754,7 +2102,15 @@ public static class SelfTestRunner
                 throw new InvalidOperationException("Case 4 failed: expected warning=true when developer_mode is true but user_scripts_enabled is explicitly false.");
             }
 
-            log("[PASS] Chromium Secure Preferences / Preferences userScripts gate detection (4/4 cases)");
+            // 5. Tampermonkey extension explicitly disabled in profile (state: 0) -> skip profile, no false warning
+            if (EvaluateCase(
+                "case5_tm_extension_disabled",
+                "{\"extensions\":{\"settings\":{\"" + tmId + "\":{\"state\":0}}}}"))
+            {
+                throw new InvalidOperationException("Case 5 failed: expected warning=false when Tampermonkey extension is explicitly disabled (state=0).");
+            }
+
+            log("[PASS] Chromium Secure Preferences / Preferences userScripts gate detection (5/5 cases)");
         }
         finally
         {

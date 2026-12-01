@@ -19,7 +19,8 @@ public sealed record AudioStageOptions(
     ushort ProcessorGroup = 0,
     int VoxLockHopsPerChunk = 4,
     bool AutoLoadDefaultVoiceprint = true,
-    bool AllowOrtIntraOpSpinning = true)
+    bool AllowOrtIntraOpSpinning = true,
+    bool ElevateOrtThreadPriority = true)
 {
     public static AudioStageOptions CreateDefault(string? baseDirectory = null)
     {

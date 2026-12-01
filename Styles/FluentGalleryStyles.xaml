@@ -579,7 +579,7 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <TextBlock Grid.Column="0"
-                       Text="{Binding FriendlyName}"
+                       Text="{Binding FriendlyName, Mode=OneTime}"
                        TextTrimming="CharacterEllipsis"
                        VerticalAlignment="Center" />
             <Border Grid.Column="1"
@@ -587,7 +587,7 @@
                     Padding="6,1"
                     CornerRadius="4"
                     Background="{DynamicResource SubtleFillColorSecondaryBrush}"
-                    Visibility="{Binding IsDefault, Converter={StaticResource BoolToVisibilityConverter}}">
+                    Visibility="{Binding IsDefault, Mode=OneTime, Converter={StaticResource BoolToVisibilityConverter}}">
                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=DeviceDefaultBadge}"
                            FontSize="11"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
@@ -604,7 +604,7 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <TextBlock Grid.Column="0"
-                       Text="{Binding FriendlyName}"
+                       Text="{Binding FriendlyName, Mode=OneTime}"
                        TextTrimming="CharacterEllipsis"
                        VerticalAlignment="Center" />
             <Border Grid.Column="1"
@@ -612,7 +612,7 @@
                     Padding="6,1"
                     CornerRadius="4"
                     Background="{DynamicResource SystemFillColorSuccessBackgroundBrush}"
-                    Visibility="{Binding IsVirtualAudioDevice, Converter={StaticResource BoolToVisibilityConverter}}">
+                    Visibility="{Binding IsVirtualAudioDevice, Mode=OneTime, Converter={StaticResource BoolToVisibilityConverter}}">
                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=DeviceVirtualBadge}"
                            FontSize="11"
                            FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
@@ -623,7 +623,7 @@
                     Padding="6,1"
                     CornerRadius="4"
                     Background="{DynamicResource SubtleFillColorSecondaryBrush}"
-                    Visibility="{Binding IsDefault, Converter={StaticResource BoolToVisibilityConverter}}">
+                    Visibility="{Binding IsDefault, Mode=OneTime, Converter={StaticResource BoolToVisibilityConverter}}">
                 <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=DeviceDefaultBadge}"
                            FontSize="11"
                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />

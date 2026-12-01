@@ -15,7 +15,13 @@ public sealed class VoiceLockController : IDisposable
 {
     private readonly string _modelsRootDirectory;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly object _disposeTokenLock = new();
     private readonly object _idleUnloadLock = new();
+    private readonly object _saveDebounceLock = new();
+    private readonly object _monitorDispatchLock = new();
+    private bool _monitorDesiredEnabled;
+    private bool _monitorDispatchRunning;
 
     private readonly SileroVadStage _vadStage = new();
     private readonly GtcrnDenoiserStage _gtcrnStage = new();
@@ -28,8 +34,10 @@ public sealed class VoiceLockController : IDisposable
     private ModelManifest? _manifest;
     private AppSettings _settings;
     private CancellationTokenSource? _idleUnloadCts;
+    private CancellationTokenSource? _pendingSaveCts;
+    private volatile bool _hasPendingDebouncedSave;
     private bool _isInitialized;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public VoiceLockController(string? modelsRootDirectory = null)
     {
@@ -82,16 +90,41 @@ public sealed class VoiceLockController : IDisposable
     public event EventHandler? VoiceprintChanged;
     public event EventHandler? BackendStateChanged;
 
+    private CancellationTokenSource CreateLinkedDisposeCts(CancellationToken externalToken)
+    {
+        lock (_disposeTokenLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return CancellationTokenSource.CreateLinkedTokenSource(externalToken, _disposeCts.Token);
+        }
+    }
+
+    private bool TryCaptureDisposeToken(out CancellationToken token)
+    {
+        lock (_disposeTokenLock)
+        {
+            if (_disposed)
+            {
+                token = CancellationToken.None;
+                return false;
+            }
+
+            token = _disposeCts.Token;
+            return true;
+        }
+    }
+
     /// <summary>
     /// Loads the model manifest, initializes all DSP/ONNX stages, and silently auto-migrates
     /// any existing <c>user_raw_voice.wav</c> into the current model variant's binary cache.
     /// </summary>
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             if (_isInitialized)
@@ -101,16 +134,16 @@ public sealed class VoiceLockController : IDisposable
 
             await Task.Run(() =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                effectiveToken.ThrowIfCancellationRequested();
                 _manifest ??= ModelManifest.LoadDefault(_modelsRootDirectory);
                 InitializeStagesLocked();
                 _pipelineEngine.ApplySettings(_settings);
                 _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
                 _isInitialized = true;
-            }, cancellationToken).ConfigureAwait(false);
+            }, effectiveToken).ConfigureAwait(false);
 
             // Auto-migrate Golden Voiceprint silently on background thread if wav lives at custom or default path.
-            await EnsureVoiceprintMigratedCoreAsync(forceRebuild: false, cancellationToken).ConfigureAwait(false);
+            await EnsureVoiceprintMigratedCoreAsync(forceRebuild: false, effectiveToken).ConfigureAwait(false);
 
             BackendStateChanged?.Invoke(this, EventArgs.Empty);
             VoiceprintChanged?.Invoke(this, EventArgs.Empty);
@@ -132,15 +165,16 @@ public sealed class VoiceLockController : IDisposable
 
     public async Task StartPipelineAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
         if (!_isInitialized)
         {
-            await InitializeAsync(cancellationToken).ConfigureAwait(false);
+            await InitializeAsync(effectiveToken).ConfigureAwait(false);
         }
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             CancelScheduledIdleUnload();
@@ -156,13 +190,14 @@ public sealed class VoiceLockController : IDisposable
 
             await Task.Run(() =>
             {
+                effectiveToken.ThrowIfCancellationRequested();
                 if (_settings.VoxLockEnabled)
                 {
                     _voxLockBackend.EnsureSessionLoaded();
                 }
                 _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
                 _pipelineEngine.Start(_settings);
-            }, cancellationToken).ConfigureAwait(false);
+            }, effectiveToken).ConfigureAwait(false);
 
             _settings.PipelineActive = true;
             _settings.Save();
@@ -219,10 +254,11 @@ public sealed class VoiceLockController : IDisposable
         string? outputDeviceId,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             bool changed = !string.Equals(_settings.SelectedInputDeviceId, inputDeviceId, StringComparison.OrdinalIgnoreCase)
@@ -236,10 +272,11 @@ public sealed class VoiceLockController : IDisposable
             {
                 await Task.Run(() =>
                 {
+                    effectiveToken.ThrowIfCancellationRequested();
                     _pipelineEngine.Stop();
                     _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
                     _pipelineEngine.Start(_settings);
-                }, cancellationToken).ConfigureAwait(false);
+                }, effectiveToken).ConfigureAwait(false);
             }
         }
         finally
@@ -250,32 +287,102 @@ public sealed class VoiceLockController : IDisposable
 
     public void UpdateMonitorLoopback(bool enabled)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _settings.MonitorLoopbackEnabled = enabled;
-        _settings.Save();
-        _pipelineEngine.SetMonitorLoopback(enabled);
+        ScheduleDebouncedSave();
+        if (_pipelineEngine.IsRunning)
+        {
+            bool shouldStartWorker = false;
+            lock (_monitorDispatchLock)
+            {
+                _monitorDesiredEnabled = enabled;
+                if (!_monitorDispatchRunning)
+                {
+                    _monitorDispatchRunning = true;
+                    shouldStartWorker = true;
+                }
+            }
+
+            if (shouldStartWorker)
+            {
+                _ = Task.Run(() =>
+                {
+                    while (true)
+                    {
+                        bool target;
+                        lock (_monitorDispatchLock)
+                        {
+                            if (_disposed)
+                            {
+                                _monitorDispatchRunning = false;
+                                return;
+                            }
+                            target = _monitorDesiredEnabled;
+                        }
+
+                        try
+                        {
+                            _pipelineEngine.SetMonitorLoopback(target);
+                        }
+                        catch
+                        {
+                            // Best-effort monitor loopback toggle.
+                        }
+
+                        lock (_monitorDispatchLock)
+                        {
+                            if (_disposed || _monitorDesiredEnabled == target)
+                            {
+                                _monitorDispatchRunning = false;
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        else
+        {
+            _pipelineEngine.SetMonitorLoopback(enabled);
+        }
     }
 
     public void UpdateStageFlags(bool vadEnabled, float vadThreshold, bool gtcrnEnabled, bool voxLockEnabled)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        float clampedThreshold = Math.Clamp(vadThreshold, 0.01f, 0.99f);
         _settings.VadEnabled = vadEnabled;
-        _settings.VadThreshold = Math.Clamp(vadThreshold, 0.01f, 0.99f);
+        _settings.VadThreshold = clampedThreshold;
         _settings.GtcrnEnabled = gtcrnEnabled;
         _settings.VoxLockEnabled = voxLockEnabled;
-        _settings.Save();
 
-        if (voxLockEnabled && _isInitialized && !_voxLockBackend.IsSessionLoaded)
+        ScheduleDebouncedSave();
+
+        if (voxLockEnabled && _isInitialized && !_voxLockBackend.IsSessionLoaded &&
+            TryCaptureDisposeToken(out CancellationToken disposeToken))
         {
             CancelScheduledIdleUnload();
             _ = Task.Run(async () =>
             {
-                if (_disposed)
-                {
-                    return;
-                }
-
-                await _operationGate.WaitAsync().ConfigureAwait(false);
+                bool acquired = false;
                 try
                 {
+                    if (_disposed || disposeToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await _operationGate.WaitAsync(disposeToken).ConfigureAwait(false);
+                    acquired = true;
+
                     if (!_disposed && _isInitialized && _settings.VoxLockEnabled && !_voxLockBackend.IsSessionLoaded)
                     {
                         _voxLockBackend.EnsureSessionLoaded();
@@ -287,9 +394,12 @@ public sealed class VoiceLockController : IDisposable
                 }
                 finally
                 {
-                    _operationGate.Release();
+                    if (acquired)
+                    {
+                        try { _operationGate.Release(); } catch (ObjectDisposedException) { }
+                    }
                 }
-            });
+            }, CancellationToken.None);
         }
 
         _pipelineEngine.ApplySettings(_settings);
@@ -298,10 +408,15 @@ public sealed class VoiceLockController : IDisposable
 
     public void UpdateCpuAffinity(bool autoAffinityEnabled, ulong selectedCoreMask, ushort processorGroup = 0)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _settings.AutoAffinityEnabled = autoAffinityEnabled;
         _settings.SelectedCoreMask = selectedCoreMask;
         _settings.SelectedProcessorGroup = processorGroup;
-        _settings.Save();
+        ScheduleDebouncedSave();
 
         _pipelineEngine.UpdateCpuAffinity(autoAffinityEnabled, selectedCoreMask, processorGroup);
     }
@@ -312,6 +427,11 @@ public sealed class VoiceLockController : IDisposable
         bool minimizeToTrayEnabled,
         bool? launchOnStartupEnabled = null)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _settings.Language = language;
         _settings.ThemePreference = themePreference;
         _settings.MinimizeToTrayEnabled = minimizeToTrayEnabled;
@@ -319,7 +439,7 @@ public sealed class VoiceLockController : IDisposable
         {
             _settings.LaunchOnStartupEnabled = launchOnStartupEnabled.Value;
         }
-        _settings.Save();
+        ScheduleDebouncedSave();
     }
 
     /// <summary>
@@ -332,10 +452,11 @@ public sealed class VoiceLockController : IDisposable
         bool? lowLatencyMode = null,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             ComputeBackend targetBackend = backend ?? _settings.ComputeBackend;
@@ -354,38 +475,55 @@ public sealed class VoiceLockController : IDisposable
                 return;
             }
 
+            ComputeBackend previousBackend = _settings.ComputeBackend;
+            VoxLockModelVariant previousVariant = _settings.VoxLockVariant;
+            bool previousLowLatency = _settings.VoxLockLowLatencyMode;
+
             _settings.ComputeBackend = targetBackend;
             _settings.VoxLockVariant = targetVariant;
             _settings.VoxLockLowLatencyMode = targetLowLatency;
-            _settings.Save();
 
             bool wasRunning = _pipelineEngine.IsRunning;
 
-            await Task.Run(() =>
+            try
             {
-                if (wasRunning)
+                await Task.Run(() =>
                 {
-                    _pipelineEngine.Stop();
-                }
+                    effectiveToken.ThrowIfCancellationRequested();
+                    if (wasRunning)
+                    {
+                        _pipelineEngine.Stop();
+                    }
 
-                _manifest ??= ModelManifest.LoadDefault(_modelsRootDirectory);
-                InitializeStagesLocked();
-                _pipelineEngine.SetStages(_vadStage, _gtcrnStage, _voxLockBackend);
-                _pipelineEngine.ApplySettings(_settings);
-                _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
-                _isInitialized = true;
-            }, cancellationToken).ConfigureAwait(false);
+                    _manifest ??= ModelManifest.LoadDefault(_modelsRootDirectory);
+                    InitializeStagesLocked();
+                    _pipelineEngine.SetStages(_vadStage, _gtcrnStage, _voxLockBackend);
+                    _pipelineEngine.ApplySettings(_settings);
+                    _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
+                    _isInitialized = true;
+                }, effectiveToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _settings.ComputeBackend = previousBackend;
+                _settings.VoxLockVariant = previousVariant;
+                _settings.VoxLockLowLatencyMode = previousLowLatency;
+                throw;
+            }
+
+            _settings.TrySave();
 
             // Auto-migrate Golden Voiceprint for the newly selected variant on background thread.
-            await EnsureVoiceprintMigratedCoreAsync(forceRebuild: false, cancellationToken).ConfigureAwait(false);
+            await EnsureVoiceprintMigratedCoreAsync(forceRebuild: false, effectiveToken).ConfigureAwait(false);
 
             if (wasRunning)
             {
                 await Task.Run(() =>
                 {
+                    effectiveToken.ThrowIfCancellationRequested();
                     _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
                     _pipelineEngine.Start(_settings);
-                }, cancellationToken).ConfigureAwait(false);
+                }, effectiveToken).ConfigureAwait(false);
             }
 
             BackendStateChanged?.Invoke(this, EventArgs.Empty);
@@ -406,19 +544,20 @@ public sealed class VoiceLockController : IDisposable
         bool forceRebuild = true,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
         if (!_isInitialized)
         {
-            await InitializeAsync(cancellationToken).ConfigureAwait(false);
+            await InitializeAsync(effectiveToken).ConfigureAwait(false);
         }
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             CancelScheduledIdleUnload();
-            VoiceprintProfileInfo? profile = await EnsureVoiceprintMigratedCoreAsync(forceRebuild, cancellationToken)
+            VoiceprintProfileInfo? profile = await EnsureVoiceprintMigratedCoreAsync(forceRebuild, effectiveToken)
                 .ConfigureAwait(false);
             VoiceprintChanged?.Invoke(this, EventArgs.Empty);
             if (!_pipelineEngine.IsRunning && !_settings.PipelineActive)
@@ -437,29 +576,31 @@ public sealed class VoiceLockController : IDisposable
         double durationSeconds = 5.0,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
         CancelScheduledIdleUnload();
 
         if (!_isInitialized)
         {
-            await InitializeAsync(cancellationToken).ConfigureAwait(false);
+            await InitializeAsync(effectiveToken).ConfigureAwait(false);
         }
 
         string wavPath = await _recorderService
-            .RecordAsync(_settings.SelectedInputDeviceId, durationSeconds, cancellationToken)
+            .RecordAsync(_settings.SelectedInputDeviceId, durationSeconds, effectiveToken)
             .ConfigureAwait(false);
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             CancelScheduledIdleUnload();
             VoiceprintProfileInfo profile = await Task.Run(() =>
             {
+                effectiveToken.ThrowIfCancellationRequested();
                 VoiceprintProfileInfo enrolled = _voxLockBackend.EnrollVoiceprint(wavPath);
                 _settings.VoiceprintWavPath = enrolled.SourceWavPath;
                 _settings.Save();
                 return enrolled;
-            }, cancellationToken).ConfigureAwait(false);
+            }, effectiveToken).ConfigureAwait(false);
 
             VoiceprintChanged?.Invoke(this, EventArgs.Empty);
             if (!_pipelineEngine.IsRunning && !_settings.PipelineActive)
@@ -492,14 +633,14 @@ public sealed class VoiceLockController : IDisposable
 
     public string? ResolveExistingVoiceprintWavPath()
     {
-        if (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
-        {
-            return VoiceprintStorage.DefaultUserRawVoiceWavPath;
-        }
-
         if (!string.IsNullOrWhiteSpace(_settings.VoiceprintWavPath) && File.Exists(_settings.VoiceprintWavPath))
         {
             return _settings.VoiceprintWavPath;
+        }
+
+        if (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath))
+        {
+            return VoiceprintStorage.DefaultUserRawVoiceWavPath;
         }
 
         return null;
@@ -648,6 +789,7 @@ public sealed class VoiceLockController : IDisposable
         }
 
         var nextCts = new CancellationTokenSource();
+        CancellationToken token;
         CancellationTokenSource? prevCts;
         lock (_idleUnloadLock)
         {
@@ -657,6 +799,8 @@ public sealed class VoiceLockController : IDisposable
                 return;
             }
 
+            // Capture token inside lock so concurrent Cancel/Dispose can never dispose nextCts before .Token is read.
+            token = nextCts.Token;
             prevCts = _idleUnloadCts;
             _idleUnloadCts = nextCts;
         }
@@ -674,7 +818,6 @@ public sealed class VoiceLockController : IDisposable
             prevCts.Dispose();
         }
 
-        CancellationToken token = nextCts.Token;
         _ = Task.Run(async () =>
         {
             try
@@ -706,21 +849,157 @@ public sealed class VoiceLockController : IDisposable
         }, CancellationToken.None);
     }
 
-    public void Dispose()
+    private void ScheduleDebouncedSave()
     {
-        if (_disposed)
+        var nextCts = new CancellationTokenSource();
+        CancellationToken token;
+        CancellationTokenSource? prevCts;
+        lock (_saveDebounceLock)
         {
-            return;
+            if (_disposed)
+            {
+                nextCts.Dispose();
+                return;
+            }
+
+            // Capture token inside lock before exposing nextCts to other threads.
+            token = nextCts.Token;
+            prevCts = _pendingSaveCts;
+            _pendingSaveCts = nextCts;
+            _hasPendingDebouncedSave = true;
         }
 
-        _disposed = true;
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            prevCts.Dispose();
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(350, token).ConfigureAwait(false);
+                bool shouldSave;
+                lock (_saveDebounceLock)
+                {
+                    shouldSave = !_disposed &&
+                                 ReferenceEquals(_pendingSaveCts, nextCts) &&
+                                 !token.IsCancellationRequested;
+                    if (shouldSave)
+                    {
+                        _hasPendingDebouncedSave = false;
+                    }
+                }
+
+                if (shouldSave)
+                {
+                    _settings.Save();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                // Best-effort debounced persistence.
+            }
+        }, CancellationToken.None);
+    }
+
+    private void CancelPendingDebouncedSave()
+    {
+        CancellationTokenSource? prevCts;
+        lock (_saveDebounceLock)
+        {
+            prevCts = _pendingSaveCts;
+            _pendingSaveCts = null;
+            _hasPendingDebouncedSave = false;
+        }
+
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            prevCts.Dispose();
+        }
+    }
+
+    private void FlushPendingSave()
+    {
+        bool needSave;
+        CancellationTokenSource? prevCts;
+        lock (_saveDebounceLock)
+        {
+            needSave = _hasPendingDebouncedSave;
+            prevCts = _pendingSaveCts;
+            _pendingSaveCts = null;
+            _hasPendingDebouncedSave = false;
+        }
+
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch { }
+            prevCts.Dispose();
+        }
+
+        if (needSave)
+        {
+            try
+            {
+                _settings.Save();
+            }
+            catch
+            {
+                // Best-effort flush on dispose.
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_disposeTokenLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            try { _disposeCts.Cancel(); } catch { }
+        }
+
+        FlushPendingSave();
         CancelScheduledIdleUnload();
-        _pipelineEngine.Dispose();
-        _recorderService.Dispose();
-        _voxLockBackend.Dispose();
-        _gtcrnStage.Dispose();
-        _vadStage.Dispose();
-        _operationGate.Dispose();
+
+        bool gateAcquired = false;
+        try
+        {
+            gateAcquired = _operationGate.Wait(2500);
+        }
+        catch
+        {
+            // Proceed with best-effort teardown.
+        }
+
+        try
+        {
+            _pipelineEngine.Dispose();
+            _recorderService.Dispose();
+            _voxLockBackend.Dispose();
+            _gtcrnStage.Dispose();
+            _vadStage.Dispose();
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                try { _operationGate.Release(); } catch { }
+                _operationGate.Dispose();
+            }
+            lock (_disposeTokenLock)
+            {
+                _disposeCts.Dispose();
+            }
+        }
     }
 
     private bool HasFp16Model() =>

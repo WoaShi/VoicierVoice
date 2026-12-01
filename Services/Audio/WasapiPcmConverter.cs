@@ -14,6 +14,7 @@ namespace VoiceLockStudio.Services.Audio;
 /// </summary>
 internal static class WasapiPcmConverter
 {
+    private static readonly Guid SubtypePcm = new("00000001-0000-0010-8000-00aa00389b71");
     private static readonly Guid SubtypeIeeeFloat = new("00000003-0000-0010-8000-00aa00389b71");
 
     public static bool IsIeeeFloat(WaveFormat format)
@@ -25,6 +26,20 @@ internal static class WasapiPcmConverter
 
         return format is WaveFormatExtensible ext && ext.SubFormat == SubtypeIeeeFloat;
     }
+
+    public static bool IsPcm(WaveFormat format)
+    {
+        if (format.Encoding == WaveFormatEncoding.Pcm)
+        {
+            return true;
+        }
+
+        return format is WaveFormatExtensible ext && ext.SubFormat == SubtypePcm;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SanitizeFinite(float sample) =>
+        float.IsFinite(sample) ? sample : 0f;
 
     public static int ReadMonoFloats(ReadOnlySpan<byte> sourceBytes, WaveFormat format, Span<float> destinationMono)
     {
@@ -42,55 +57,100 @@ internal static class WasapiPcmConverter
 
         if (isFloat && format.BitsPerSample == 32)
         {
-            ReadOnlySpan<float> floatSrc = MemoryMarshal.Cast<byte, float>(sourceBytes);
-            if (channels == 1)
+            if (blockAlign == channels * 4 && BitConverter.IsLittleEndian)
             {
-                floatSrc.Slice(0, frameCount).CopyTo(destinationMono);
-                return frameCount;
-            }
-
-            if (channels == 2)
-            {
-                int f = 0;
-                if (Vector128.IsHardwareAccelerated && frameCount >= 4)
+                ReadOnlySpan<float> floatSrc = MemoryMarshal.Cast<byte, float>(sourceBytes);
+                if (channels == 1)
                 {
-                    ref float srcRef = ref MemoryMarshal.GetReference(floatSrc);
-                    ref float dstRef = ref MemoryMarshal.GetReference(destinationMono);
-                    Vector128<float> half = Vector128.Create(0.5f);
-                    int limit = frameCount - 4;
-
-                    for (; f <= limit; f += 4)
+                    int f = 0;
+                    if (Vector<float>.IsSupported && frameCount >= Vector<float>.Count)
                     {
-                        nuint srcOff = (nuint)(f * 2);
-                        Vector128<float> v0 = Vector128.LoadUnsafe(ref srcRef, srcOff);
-                        Vector128<float> v1 = Vector128.LoadUnsafe(ref srcRef, srcOff + 4);
+                        ref float srcRef = ref MemoryMarshal.GetReference(floatSrc);
+                        ref float dstRef = ref MemoryMarshal.GetReference(destinationMono);
+                        int vecCount = Vector<float>.Count;
+                        int limit = frameCount - vecCount;
+                        var vPosInf = new Vector<float>(float.PositiveInfinity);
 
-                        Vector128<float> left;
-                        Vector128<float> right;
-                        if (Sse.IsSupported)
+                        for (; f <= limit; f += vecCount)
                         {
-                            left = Sse.Shuffle(v0, v1, 0x88);
-                            right = Sse.Shuffle(v0, v1, 0xDD);
+                            nuint off = (nuint)f;
+                            Vector<float> v = Vector.LoadUnsafe(ref srcRef, off);
+                            Vector<float> finite = Vector.ConditionalSelect(
+                                Vector.LessThan(Vector.Abs(v), vPosInf),
+                                v,
+                                Vector<float>.Zero);
+                            finite.StoreUnsafe(ref dstRef, off);
                         }
-                        else if (AdvSimd.Arm64.IsSupported)
-                        {
-                            left = AdvSimd.Arm64.UnzipEven(v0, v1);
-                            right = AdvSimd.Arm64.UnzipOdd(v0, v1);
-                        }
-                        else
-                        {
-                            left = Vector128.Create(v0[0], v0[2], v1[0], v1[2]);
-                            right = Vector128.Create(v0[1], v0[3], v1[1], v1[3]);
-                        }
-
-                        ((left + right) * half).StoreUnsafe(ref dstRef, (nuint)f);
                     }
+
+                    for (; f < frameCount; f++)
+                    {
+                        destinationMono[f] = SanitizeFinite(floatSrc[f]);
+                    }
+                    return frameCount;
                 }
 
-                for (; f < frameCount; f++)
+                if (channels == 2)
                 {
-                    int baseIdx = f * 2;
-                    destinationMono[f] = (floatSrc[baseIdx] + floatSrc[baseIdx + 1]) * 0.5f;
+                    int f = 0;
+                    if (Vector128.IsHardwareAccelerated && frameCount >= 4)
+                    {
+                        ref float srcRef = ref MemoryMarshal.GetReference(floatSrc);
+                        ref float dstRef = ref MemoryMarshal.GetReference(destinationMono);
+                        Vector128<float> half = Vector128.Create(0.5f);
+                        Vector128<float> vPosInf = Vector128.Create(float.PositiveInfinity);
+                        int limit = frameCount - 4;
+
+                        for (; f <= limit; f += 4)
+                        {
+                            nuint srcOff = (nuint)(f * 2);
+                            Vector128<float> v0 = Vector128.LoadUnsafe(ref srcRef, srcOff);
+                            Vector128<float> v1 = Vector128.LoadUnsafe(ref srcRef, srcOff + 4);
+                            v0 = Vector128.ConditionalSelect(Vector128.LessThan(Vector128.Abs(v0), vPosInf), v0, Vector128<float>.Zero);
+                            v1 = Vector128.ConditionalSelect(Vector128.LessThan(Vector128.Abs(v1), vPosInf), v1, Vector128<float>.Zero);
+
+                            Vector128<float> left;
+                            Vector128<float> right;
+                            if (Sse.IsSupported)
+                            {
+                                left = Sse.Shuffle(v0, v1, 0x88);
+                                right = Sse.Shuffle(v0, v1, 0xDD);
+                            }
+                            else if (AdvSimd.Arm64.IsSupported)
+                            {
+                                left = AdvSimd.Arm64.UnzipEven(v0, v1);
+                                right = AdvSimd.Arm64.UnzipOdd(v0, v1);
+                            }
+                            else
+                            {
+                                left = Vector128.Create(v0[0], v0[2], v1[0], v1[2]);
+                                right = Vector128.Create(v0[1], v0[3], v1[1], v1[3]);
+                            }
+
+                            ((left + right) * half).StoreUnsafe(ref dstRef, (nuint)f);
+                        }
+                    }
+
+                    for (; f < frameCount; f++)
+                    {
+                        int baseIdx = f * 2;
+                        float l = SanitizeFinite(floatSrc[baseIdx]);
+                        float r = SanitizeFinite(floatSrc[baseIdx + 1]);
+                        destinationMono[f] = (l + r) * 0.5f;
+                    }
+
+                    return frameCount;
+                }
+
+                for (int f = 0; f < frameCount; f++)
+                {
+                    int baseIdx = f * channels;
+                    float sum = 0f;
+                    for (int c = 0; c < channels; c++)
+                    {
+                        sum += SanitizeFinite(floatSrc[baseIdx + c]);
+                    }
+                    destinationMono[f] = sum * invChannels;
                 }
 
                 return frameCount;
@@ -98,11 +158,12 @@ internal static class WasapiPcmConverter
 
             for (int f = 0; f < frameCount; f++)
             {
-                int baseIdx = f * channels;
+                int frameOffset = f * blockAlign;
                 float sum = 0f;
                 for (int c = 0; c < channels; c++)
                 {
-                    sum += floatSrc[baseIdx + c];
+                    float s = BinaryPrimitives.ReadSingleLittleEndian(sourceBytes.Slice(frameOffset + c * 4, 4));
+                    sum += SanitizeFinite(s);
                 }
                 destinationMono[f] = sum * invChannels;
             }
@@ -110,7 +171,12 @@ internal static class WasapiPcmConverter
             return frameCount;
         }
 
-        if (!isFloat && format.BitsPerSample == 16)
+        if (!IsPcm(format))
+        {
+            return 0;
+        }
+
+        if (format.BitsPerSample == 16)
         {
             const float scale16 = 1f / 32768f;
             if (channels == 1 && blockAlign == 2 && BitConverter.IsLittleEndian)
@@ -257,88 +323,115 @@ internal static class WasapiPcmConverter
         int channels = Math.Max(1, targetFormat.Channels);
         int bytesPerSample = targetFormat.BitsPerSample / 8;
         int blockAlign = Math.Max(bytesPerSample * channels, targetFormat.BlockAlign);
+        if (blockAlign <= 0 || destinationBytes.Length < blockAlign)
+        {
+            return;
+        }
+
         int frameCount = Math.Min(sourceMono.Length, destinationBytes.Length / blockAlign);
 
         bool isFloat = IsIeeeFloat(targetFormat);
         if (isFloat && targetFormat.BitsPerSample == 32)
         {
-            Span<float> dstFloat = MemoryMarshal.Cast<byte, float>(destinationBytes);
-            if (channels == 1)
+            if (blockAlign == channels * 4 && BitConverter.IsLittleEndian)
             {
-                int f = 0;
-                if (Vector<float>.IsSupported && frameCount >= Vector<float>.Count)
+                Span<float> dstFloat = MemoryMarshal.Cast<byte, float>(destinationBytes);
+                if (channels == 1)
                 {
-                    ref float srcRef = ref MemoryMarshal.GetReference(sourceMono);
-                    ref float dstRef = ref MemoryMarshal.GetReference(dstFloat);
-                    int vecCount = Vector<float>.Count;
-                    int limit = frameCount - vecCount;
-                    var vNegOne = new Vector<float>(-1f);
-                    var vPosOne = new Vector<float>(1f);
-
-                    for (; f <= limit; f += vecCount)
+                    int f = 0;
+                    if (Vector<float>.IsSupported && frameCount >= Vector<float>.Count)
                     {
-                        nuint off = (nuint)f;
-                        Vector<float> v = Vector.LoadUnsafe(ref srcRef, off);
-                        Vector<float> finite = Vector.ConditionalSelect(Vector.Equals(v, v), v, Vector<float>.Zero);
-                        Vector<float> clamped = Vector.Max(vNegOne, Vector.Min(vPosOne, finite));
-                        clamped.StoreUnsafe(ref dstRef, off);
+                        ref float srcRef = ref MemoryMarshal.GetReference(sourceMono);
+                        ref float dstRef = ref MemoryMarshal.GetReference(dstFloat);
+                        int vecCount = Vector<float>.Count;
+                        int limit = frameCount - vecCount;
+                        var vNegOne = new Vector<float>(-1f);
+                        var vPosOne = new Vector<float>(1f);
+                        var vPosInf = new Vector<float>(float.PositiveInfinity);
+
+                        for (; f <= limit; f += vecCount)
+                        {
+                            nuint off = (nuint)f;
+                            Vector<float> v = Vector.LoadUnsafe(ref srcRef, off);
+                            Vector<float> finite = Vector.ConditionalSelect(
+                                Vector.LessThan(Vector.Abs(v), vPosInf),
+                                v,
+                                Vector<float>.Zero);
+                            Vector<float> clamped = Vector.Max(vNegOne, Vector.Min(vPosOne, finite));
+                            clamped.StoreUnsafe(ref dstRef, off);
+                        }
                     }
-                }
 
-                for (; f < frameCount; f++)
-                {
-                    dstFloat[f] = SanitizeAndClamp(sourceMono[f]);
-                }
-                return;
-            }
-
-            if (channels == 2)
-            {
-                int f = 0;
-                if (Vector128.IsHardwareAccelerated && frameCount >= 4)
-                {
-                    ref float srcRef = ref MemoryMarshal.GetReference(sourceMono);
-                    ref float dstRef = ref MemoryMarshal.GetReference(dstFloat);
-                    Vector128<float> vNegOne = Vector128.Create(-1f);
-                    Vector128<float> vPosOne = Vector128.Create(1f);
-                    int limit = frameCount - 4;
-
-                    for (; f <= limit; f += 4)
+                    for (; f < frameCount; f++)
                     {
-                        Vector128<float> v = Vector128.LoadUnsafe(ref srcRef, (nuint)f);
-                        Vector128<float> finite = Vector128.ConditionalSelect(Vector128.Equals(v, v), v, Vector128<float>.Zero);
-                        Vector128<float> clamped = Vector128.Max(vNegOne, Vector128.Min(vPosOne, finite));
-
-                        Vector128<float> lo;
-                        Vector128<float> hi;
-                        if (Sse.IsSupported)
-                        {
-                            lo = Sse.UnpackLow(clamped, clamped);
-                            hi = Sse.UnpackHigh(clamped, clamped);
-                        }
-                        else if (AdvSimd.Arm64.IsSupported)
-                        {
-                            lo = AdvSimd.Arm64.ZipLow(clamped, clamped);
-                            hi = AdvSimd.Arm64.ZipHigh(clamped, clamped);
-                        }
-                        else
-                        {
-                            lo = Vector128.Create(clamped[0], clamped[0], clamped[1], clamped[1]);
-                            hi = Vector128.Create(clamped[2], clamped[2], clamped[3], clamped[3]);
-                        }
-
-                        nuint dstOff = (nuint)(f * 2);
-                        lo.StoreUnsafe(ref dstRef, dstOff);
-                        hi.StoreUnsafe(ref dstRef, dstOff + 4);
+                        dstFloat[f] = SanitizeAndClamp(sourceMono[f]);
                     }
+                    return;
                 }
 
-                for (; f < frameCount; f++)
+                if (channels == 2)
+                {
+                    int f = 0;
+                    if (Vector128.IsHardwareAccelerated && frameCount >= 4)
+                    {
+                        ref float srcRef = ref MemoryMarshal.GetReference(sourceMono);
+                        ref float dstRef = ref MemoryMarshal.GetReference(dstFloat);
+                        Vector128<float> vNegOne = Vector128.Create(-1f);
+                        Vector128<float> vPosOne = Vector128.Create(1f);
+                        Vector128<float> vPosInf = Vector128.Create(float.PositiveInfinity);
+                        int limit = frameCount - 4;
+
+                        for (; f <= limit; f += 4)
+                        {
+                            Vector128<float> v = Vector128.LoadUnsafe(ref srcRef, (nuint)f);
+                            Vector128<float> finite = Vector128.ConditionalSelect(
+                                Vector128.LessThan(Vector128.Abs(v), vPosInf),
+                                v,
+                                Vector128<float>.Zero);
+                            Vector128<float> clamped = Vector128.Max(vNegOne, Vector128.Min(vPosOne, finite));
+
+                            Vector128<float> lo;
+                            Vector128<float> hi;
+                            if (Sse.IsSupported)
+                            {
+                                lo = Sse.UnpackLow(clamped, clamped);
+                                hi = Sse.UnpackHigh(clamped, clamped);
+                            }
+                            else if (AdvSimd.Arm64.IsSupported)
+                            {
+                                lo = AdvSimd.Arm64.ZipLow(clamped, clamped);
+                                hi = AdvSimd.Arm64.ZipHigh(clamped, clamped);
+                            }
+                            else
+                            {
+                                lo = Vector128.Create(clamped[0], clamped[0], clamped[1], clamped[1]);
+                                hi = Vector128.Create(clamped[2], clamped[2], clamped[3], clamped[3]);
+                            }
+
+                            nuint dstOff = (nuint)(f * 2);
+                            lo.StoreUnsafe(ref dstRef, dstOff);
+                            hi.StoreUnsafe(ref dstRef, dstOff + 4);
+                        }
+                    }
+
+                    for (; f < frameCount; f++)
+                    {
+                        float sample = SanitizeAndClamp(sourceMono[f]);
+                        int baseIdx = f * 2;
+                        dstFloat[baseIdx] = sample;
+                        dstFloat[baseIdx + 1] = sample;
+                    }
+                    return;
+                }
+
+                for (int f = 0; f < frameCount; f++)
                 {
                     float sample = SanitizeAndClamp(sourceMono[f]);
-                    int baseIdx = f * 2;
-                    dstFloat[baseIdx] = sample;
-                    dstFloat[baseIdx + 1] = sample;
+                    int baseIdx = f * channels;
+                    for (int c = 0; c < channels; c++)
+                    {
+                        dstFloat[baseIdx + c] = sample;
+                    }
                 }
                 return;
             }
@@ -346,12 +439,18 @@ internal static class WasapiPcmConverter
             for (int f = 0; f < frameCount; f++)
             {
                 float sample = SanitizeAndClamp(sourceMono[f]);
-                int baseIdx = f * channels;
+                int frameOffset = f * blockAlign;
                 for (int c = 0; c < channels; c++)
                 {
-                    dstFloat[baseIdx + c] = sample;
+                    BinaryPrimitives.WriteSingleLittleEndian(destinationBytes.Slice(frameOffset + c * 4, 4), sample);
                 }
             }
+            return;
+        }
+
+        if (!IsPcm(targetFormat))
+        {
+            destinationBytes.Slice(0, frameCount * blockAlign).Clear();
             return;
         }
 

@@ -42,12 +42,12 @@ public sealed class AudioPipelineEngine : IDisposable
 
     // Pre-allocated hot-path buffers & resamplers
     private readonly AudioRingBuffer _inputRing16k = new(16384);
-    private readonly AudioRingBuffer _primaryOutRing = new(32768);
-    private readonly AudioRingBuffer _monitorOutRing = new(32768);
+    private readonly AudioRingBuffer _primaryOutRing = new(65536);
+    private readonly AudioRingBuffer _monitorOutRing = new(65536);
 
     private readonly StreamingResampler _inputResampler = new(48000, DspSampleRate);
     private readonly StreamingResampler _primaryOutResampler = new(DspSampleRate, 48000);
-    private readonly StreamingResampler _monitorOutResampler = new(DspSampleRate, 48000);
+    private StreamingResampler _monitorOutResampler = new(DspSampleRate, 48000);
 
     private readonly float[] _captureMonoScratch = new float[16384];
     private readonly float[] _capture16kScratch = new float[16384];
@@ -90,6 +90,7 @@ public sealed class AudioPipelineEngine : IDisposable
 
     // Runtime state
     private WasapiCapture? _capture;
+    private WaveFormat? _captureWaveFormat;
     private WasapiOut? _primaryOut;
     private WasapiOut? _monitorOut;
     private RingBufferWaveProvider? _primaryWaveProvider;
@@ -106,7 +107,7 @@ public sealed class AudioPipelineEngine : IDisposable
     private CancellationTokenSource? _runCts;
     private IDisposable? _processAudioBoostScope;
     private volatile bool _isRunning;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     // Telemetry & counters
     private long _bufferOverruns;
@@ -168,11 +169,25 @@ public sealed class AudioPipelineEngine : IDisposable
         _vadThreshold = Math.Clamp(settings.VadThreshold, 0.01f, 0.99f);
         _gtcrnEnabled = settings.GtcrnEnabled;
         _voxLockEnabled = settings.VoxLockEnabled;
+        ComputeBackend prevBackend = _activeComputeBackend;
         _activeComputeBackend = ResolveEffectiveComputeBackend(settings.ComputeBackend);
-        _activeBackendDescription = _activeComputeBackend == ComputeBackend.Cuda ? "CUDA" : "CPU";
+        if (prevBackend != _activeComputeBackend || string.IsNullOrWhiteSpace(_activeBackendDescription))
+        {
+            _activeBackendDescription = _activeComputeBackend == ComputeBackend.Cuda ? "CUDA" : "CPU";
+        }
 
-        UpdateCpuAffinity(settings.AutoAffinityEnabled, settings.SelectedCoreMask, settings.SelectedProcessorGroup);
-        SetMonitorLoopback(settings.MonitorLoopbackEnabled);
+        bool affinityChanged = _autoAffinityEnabled != settings.AutoAffinityEnabled
+            || unchecked((ulong)Interlocked.Read(ref _selectedCoreMask)) != settings.SelectedCoreMask
+            || Volatile.Read(ref _selectedProcessorGroup) != settings.SelectedProcessorGroup;
+        if (affinityChanged)
+        {
+            UpdateCpuAffinity(settings.AutoAffinityEnabled, settings.SelectedCoreMask, settings.SelectedProcessorGroup);
+        }
+
+        if (_monitorLoopbackEnabled != settings.MonitorLoopbackEnabled)
+        {
+            SetMonitorLoopback(settings.MonitorLoopbackEnabled);
+        }
 
         int prebufferMs = GetOutputPrebufferMs();
         int maxBacklogMs = GetOutputMaxBacklogMs();
@@ -182,11 +197,16 @@ public sealed class AudioPipelineEngine : IDisposable
 
     public void UpdateCpuAffinity(bool autoAffinityEnabled, ulong selectedCoreMask, ushort processorGroup = 0)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _autoAffinityEnabled = autoAffinityEnabled;
         Interlocked.Exchange(ref _selectedCoreMask, unchecked((long)selectedCoreMask));
         Volatile.Write(ref _selectedProcessorGroup, processorGroup);
         _affinityUpdatePending = true;
-        _dspWorkSignal.Set();
+        TrySignalDspWork();
     }
 
     public void SetActiveBackend(ComputeBackend backend, string description)
@@ -224,16 +244,17 @@ public sealed class AudioPipelineEngine : IDisposable
 
         lock (_lifecycleLock)
         {
-            if (!_isRunning)
+            if (_disposed || !_isRunning)
             {
                 return;
             }
 
-            if (enabled && _monitorOut is null && !_monitorSharesPrimaryDevice)
+            bool desired = _monitorLoopbackEnabled;
+            if (desired && _monitorOut is null && !_monitorSharesPrimaryDevice)
             {
                 TryStartMonitorOutputLocked();
             }
-            else if (!enabled && _monitorOut is not null)
+            else if (!desired && _monitorOut is not null)
             {
                 StopMonitorOutputLocked();
             }
@@ -247,12 +268,17 @@ public sealed class AudioPipelineEngine : IDisposable
 
         lock (_lifecycleLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_isRunning)
             {
                 return;
             }
 
+            // Ensure any faulted remnants from a previous crashed capture/render session are cleaned up before restart.
+            StopInternalLocked();
+
             ApplySettings(settings);
+            _affinityUpdatePending = true;
             PublishTelemetry(TelemetrySnapshot.Idle with
             {
                 TimestampUtc = DateTimeOffset.UtcNow,
@@ -312,21 +338,22 @@ public sealed class AudioPipelineEngine : IDisposable
                     out bool primaryUsedEventSync);
 
                 _primaryRenderRate = _primaryOut.OutputWaveFormat.SampleRate;
-                _inputResampler.Configure(_capture.WaveFormat.SampleRate, DspSampleRate);
+                _captureWaveFormat = _capture.WaveFormat;
+                _inputResampler.Configure(_captureWaveFormat.SampleRate, DspSampleRate);
                 _primaryOutResampler.Configure(DspSampleRate, _primaryRenderRate);
 
                 string? defaultRenderId = _deviceService.GetDefaultDeviceId(DataFlow.Render, Role.Multimedia);
                 _monitorSharesPrimaryDevice = string.IsNullOrEmpty(defaultRenderId)
                     || string.Equals(defaultRenderId, _primaryRenderDeviceId, StringComparison.OrdinalIgnoreCase);
 
+                _runCts = new CancellationTokenSource();
+                _isRunning = true;
+                _dspWarmupReady.Reset();
+
                 if (_monitorLoopbackEnabled && !_monitorSharesPrimaryDevice)
                 {
                     TryStartMonitorOutputLocked();
                 }
-
-                _runCts = new CancellationTokenSource();
-                _isRunning = true;
-                _dspWarmupReady.Reset();
 
                 _capture.DataAvailable += OnCaptureDataAvailable;
                 _capture.RecordingStopped += OnCaptureStopped;
@@ -356,6 +383,10 @@ public sealed class AudioPipelineEngine : IDisposable
                         _primaryRenderRate = rate;
                         _primaryOutResampler.Configure(DspSampleRate, _primaryRenderRate);
                     });
+                if (_primaryOut is not null)
+                {
+                    _primaryOut.PlaybackStopped += OnPrimaryPlaybackStopped;
+                }
                 try
                 {
                     _capture.StartRecording();
@@ -367,7 +398,8 @@ public sealed class AudioPipelineEngine : IDisposable
                     _capture.Dispose();
 
                     _capture = new WasapiCapture(_captureDevice, useEventSync: false, audioBufferMillisecondsLength: PollingCaptureBufferMs);
-                    _inputResampler.Configure(_capture.WaveFormat.SampleRate, DspSampleRate);
+                    _captureWaveFormat = _capture.WaveFormat;
+                    _inputResampler.Configure(_captureWaveFormat.SampleRate, DspSampleRate);
                     _capture.DataAvailable += OnCaptureDataAvailable;
                     _capture.RecordingStopped += OnCaptureStopped;
                     _capture.StartRecording();
@@ -400,8 +432,8 @@ public sealed class AudioPipelineEngine : IDisposable
     private void StopInternalLocked()
     {
         _isRunning = false;
-        _runCts?.Cancel();
-        _dspWorkSignal.Set();
+        try { _runCts?.Cancel(); } catch (ObjectDisposedException) { }
+        TrySignalDspWork();
 
         if (_capture is not null)
         {
@@ -417,35 +449,40 @@ public sealed class AudioPipelineEngine : IDisposable
             }
         }
 
-        try
+        if (_primaryOut is not null)
         {
-            _primaryOut?.Stop();
-        }
-        catch
-        {
-            // Ignore stop races.
+            _primaryOut.PlaybackStopped -= OnPrimaryPlaybackStopped;
+            try
+            {
+                _primaryOut.Stop();
+            }
+            catch
+            {
+                // Ignore stop races.
+            }
         }
 
         StopMonitorOutputLocked();
 
         if (_dspThread is not null && _dspThread.IsAlive && !ReferenceEquals(Thread.CurrentThread, _dspThread))
         {
-            _dspThread.Join(1500);
+            _dspThread.Join(2500);
         }
 
         _dspThread = null;
         _runCts?.Dispose();
         _runCts = null;
 
-        _capture?.Dispose();
+        try { _capture?.Dispose(); } catch { }
         _capture = null;
-        _primaryOut?.Dispose();
+        _captureWaveFormat = null;
+        try { _primaryOut?.Dispose(); } catch { }
         _primaryOut = null;
         _primaryWaveProvider = null;
 
-        _captureDevice?.Dispose();
+        try { _captureDevice?.Dispose(); } catch { }
         _captureDevice = null;
-        _primaryRenderDevice?.Dispose();
+        try { _primaryRenderDevice?.Dispose(); } catch { }
         _primaryRenderDevice = null;
         _primaryRenderDeviceId = null;
 
@@ -454,98 +491,166 @@ public sealed class AudioPipelineEngine : IDisposable
 
     private void TryStartMonitorOutputLocked()
     {
-        lock (_monitorLock)
+        // Perform slow COM device resolution, WASAPI initialization, and resampler setup OUTSIDE _monitorLock
+        // so toggling monitor loopback never stalls the real-time DSP thread.
+        MMDevice? defaultSpeakers = null;
+        WasapiOut? newMonitorOut = null;
+        RingBufferWaveProvider? newMonitorProvider = null;
+
+        try
         {
-            try
+            defaultSpeakers = _deviceService.ResolveDevice(null, DataFlow.Render);
+            if (defaultSpeakers is null ||
+                string.Equals(defaultSpeakers.ID, _primaryRenderDeviceId, StringComparison.OrdinalIgnoreCase))
             {
-                MMDevice? defaultSpeakers = _deviceService.ResolveDevice(null, DataFlow.Render);
-                if (defaultSpeakers is null ||
-                    string.Equals(defaultSpeakers.ID, _primaryRenderDeviceId, StringComparison.OrdinalIgnoreCase))
+                defaultSpeakers?.Dispose();
+                _monitorSharesPrimaryDevice = true;
+                return;
+            }
+
+            _monitorOutRing.Reset();
+            int renderLatencyMs = GetRenderLatencyMs();
+            int prebufferMs = GetOutputPrebufferMs();
+            int maxBacklogMs = GetOutputMaxBacklogMs();
+            newMonitorOut = CreateAndInitWasapiOutWithFallback(
+                defaultSpeakers,
+                _monitorOutRing,
+                null,
+                renderLatencyMs,
+                prebufferMs,
+                maxBacklogMs,
+                out newMonitorProvider,
+                out bool monitorUsedEventSync);
+            newMonitorProvider?.SetAdaptiveCushionMs(_adaptiveExtraCushionMs);
+            int monitorRate = newMonitorOut.OutputWaveFormat.SampleRate;
+            var newMonitorResampler = new StreamingResampler(DspSampleRate, monitorRate);
+
+            PlayWasapiOutWithFallback(
+                ref newMonitorOut,
+                ref newMonitorProvider,
+                monitorUsedEventSync,
+                defaultSpeakers,
+                _monitorOutRing,
+                null,
+                renderLatencyMs,
+                prebufferMs,
+                maxBacklogMs,
+                rate =>
                 {
-                    defaultSpeakers?.Dispose();
-                    _monitorSharesPrimaryDevice = true;
-                    return;
-                }
+                    monitorRate = rate;
+                    newMonitorResampler.Configure(DspSampleRate, rate);
+                });
 
-                _monitorRenderDevice = defaultSpeakers;
-                _monitorOutRing.Reset();
-                _monitorSilenceFrac = 0;
-
-                int renderLatencyMs = GetRenderLatencyMs();
-                int prebufferMs = GetOutputPrebufferMs();
-                int maxBacklogMs = GetOutputMaxBacklogMs();
-                _monitorOut = CreateAndInitWasapiOutWithFallback(
-                    _monitorRenderDevice,
-                    _monitorOutRing,
-                    null,
-                    renderLatencyMs,
-                    prebufferMs,
-                    maxBacklogMs,
-                    out _monitorWaveProvider,
-                    out bool monitorUsedEventSync);
-                _monitorWaveProvider?.SetAdaptiveCushionMs(_adaptiveExtraCushionMs);
-                _monitorRenderRate = _monitorOut.OutputWaveFormat.SampleRate;
-                _monitorOutResampler.Configure(DspSampleRate, _monitorRenderRate);
-                PlayWasapiOutWithFallback(
-                    ref _monitorOut,
-                    ref _monitorWaveProvider,
-                    monitorUsedEventSync,
-                    _monitorRenderDevice,
-                    _monitorOutRing,
-                    null,
-                    renderLatencyMs,
-                    prebufferMs,
-                    maxBacklogMs,
-                    rate =>
-                    {
-                        _monitorRenderRate = rate;
-                        _monitorOutResampler.Configure(DspSampleRate, _monitorRenderRate);
-                    });
-            }
-            catch
+            if (newMonitorOut is null)
             {
-                StopMonitorOutputLocked();
+                defaultSpeakers.Dispose();
+                return;
             }
+
+            newMonitorOut.PlaybackStopped += OnMonitorPlaybackStopped;
+
+            bool published = false;
+            lock (_monitorLock)
+            {
+                if (_isRunning && !_disposed && _monitorLoopbackEnabled && _monitorOut is null)
+                {
+                    _monitorRenderDevice = defaultSpeakers;
+                    _monitorWaveProvider = newMonitorProvider;
+                    _monitorRenderRate = monitorRate;
+                    _monitorOutResampler = newMonitorResampler;
+                    _monitorSilenceFrac = 0;
+                    _monitorOut = newMonitorOut;
+                    published = true;
+                }
+            }
+
+            if (!published)
+            {
+                newMonitorOut.PlaybackStopped -= OnMonitorPlaybackStopped;
+                try { newMonitorOut.Stop(); } catch { }
+                try { newMonitorOut.Dispose(); } catch { }
+                try { defaultSpeakers.Dispose(); } catch { }
+            }
+        }
+        catch
+        {
+            if (newMonitorOut is not null)
+            {
+                newMonitorOut.PlaybackStopped -= OnMonitorPlaybackStopped;
+                try { newMonitorOut.Stop(); } catch { }
+                try { newMonitorOut.Dispose(); } catch { }
+            }
+            try { defaultSpeakers?.Dispose(); } catch { }
         }
     }
 
     private void StopMonitorOutputLocked()
     {
+        WasapiOut? oldMonitorOut;
+        MMDevice? oldMonitorDevice;
+
+        // Detach references quickly under _monitorLock, then perform blocking Stop()/Dispose() outside the lock.
         lock (_monitorLock)
         {
+            oldMonitorOut = _monitorOut;
+            oldMonitorDevice = _monitorRenderDevice;
+            _monitorOut = null;
+            _monitorWaveProvider = null;
+            _monitorRenderDevice = null;
+        }
+
+        if (oldMonitorOut is not null)
+        {
+            oldMonitorOut.PlaybackStopped -= OnMonitorPlaybackStopped;
             try
             {
-                _monitorOut?.Stop();
+                oldMonitorOut.Stop();
             }
             catch
             {
                 // Ignore stop races.
             }
 
-            _monitorOut?.Dispose();
-            _monitorOut = null;
-            _monitorWaveProvider = null;
-            _monitorRenderDevice?.Dispose();
-            _monitorRenderDevice = null;
-            _monitorOutRing.Reset();
+            try
+            {
+                oldMonitorOut.Dispose();
+            }
+            catch
+            {
+                // Ignore dispose races.
+            }
+        }
+
+        try { oldMonitorDevice?.Dispose(); } catch { }
+
+        lock (_monitorLock)
+        {
+            if (_monitorOut is null)
+            {
+                _monitorOutRing.Reset();
+            }
         }
     }
 
     private void OnCaptureDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (!_isRunning || e.BytesRecorded <= 0 || _capture is null)
+        WaveFormat? fmt = _captureWaveFormat;
+        if (!_isRunning || e.BytesRecorded <= 0 || fmt is null)
         {
             return;
         }
 
-        WaveFormat fmt = _capture.WaveFormat;
         int blockAlign = Math.Max(1, fmt.BlockAlign);
         int totalFrames = e.BytesRecorded / blockAlign;
+        int maxInputFramesForScratch = fmt.SampleRate > 0 && fmt.SampleRate < DspSampleRate
+            ? Math.Max(1, (int)((_capture16kScratch.Length - 64) * (long)fmt.SampleRate / DspSampleRate))
+            : _captureMonoScratch.Length;
+        int maxChunkFrames = Math.Min(_captureMonoScratch.Length, maxInputFramesForScratch);
         int offset = 0;
 
         while (offset < totalFrames)
         {
-            int chunkFrames = Math.Min(totalFrames - offset, _captureMonoScratch.Length);
+            int chunkFrames = Math.Min(totalFrames - offset, maxChunkFrames);
             int byteOffset = offset * blockAlign;
             int byteLen = chunkFrames * blockAlign;
 
@@ -577,7 +682,7 @@ public sealed class AudioPipelineEngine : IDisposable
 
         if (_inputRing16k.AvailableRead >= HopSizeSamples)
         {
-            _dspWorkSignal.Set();
+            TrySignalDspWork();
         }
     }
 
@@ -585,18 +690,80 @@ public sealed class AudioPipelineEngine : IDisposable
     {
         if (e.Exception is not null && _isRunning)
         {
-            _isRunning = false;
-            _runCts?.Cancel();
-            _dspWorkSignal.Set();
+            HandleFatalPipelineFault($"Capture error: {e.Exception.Message}", e.Exception);
+        }
+    }
 
-            PublishTelemetry(LatestTelemetry with
+    private void OnPrimaryPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (_isRunning && ReferenceEquals(sender, _primaryOut))
+        {
+            Exception fault = e.Exception ?? new InvalidOperationException("Primary WASAPI render output stopped unexpectedly.");
+            HandleFatalPipelineFault($"Render error: {fault.Message}", fault);
+        }
+    }
+
+    private void OnMonitorPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (_isRunning && ReferenceEquals(sender, _monitorOut))
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                TimestampUtc = DateTimeOffset.UtcNow,
-                State = PipelineRunState.Faulted,
-                StatusText = $"Capture error: {e.Exception.Message}"
-            }, forceEvent: true);
+                lock (_lifecycleLock)
+                {
+                    if (!_disposed && ReferenceEquals(sender, _monitorOut))
+                    {
+                        StopMonitorOutputLocked();
+                    }
+                }
+            });
+        }
+    }
 
-            PipelineFaulted?.Invoke(this, e.Exception);
+    private void HandleFatalPipelineFault(string statusText, Exception ex)
+    {
+        _isRunning = false;
+        try { _runCts?.Cancel(); } catch (ObjectDisposedException) { }
+        TrySignalDspWork();
+
+        PublishTelemetry(LatestTelemetry with
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            State = PipelineRunState.Faulted,
+            StatusText = statusText
+        }, forceEvent: true);
+
+        PipelineFaulted?.Invoke(this, ex);
+        ScheduleFaultCleanup();
+    }
+
+    private void ScheduleFaultCleanup()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            lock (_lifecycleLock)
+            {
+                if (!_isRunning)
+                {
+                    StopInternalLocked();
+                }
+            }
+        });
+    }
+
+    private void TrySignalDspWork()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _dspWorkSignal.Set();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -604,57 +771,58 @@ public sealed class AudioPipelineEngine : IDisposable
     {
         var token = (CancellationToken)state!;
         using CpuAffinityManager.MmcssAudioScope? mmcssScope = CpuAffinityManager.TryRegisterCurrentThreadProAudio();
-        try
-        {
-            ApplyAffinityOnDspThread(mmcssScope);
-            _vadStage?.Warmup();
-            _gtcrnStage?.Warmup();
-            _voxLockBackend?.Warmup();
-        }
-        finally
-        {
-            _dspWarmupReady.Set();
-        }
-
-        int vadAccumOffset = 0;
-        int voxStagingCount = 0;
-        int hangoverRemaining = 0;
-        int consecutiveSilenceFrames = 0;
-        bool vadSpeechActive = true;
-        bool wasVadGated = false;
-        bool hasHeldSilenceHop = false;
-        bool heldHopPreDenoised = false;
-        float lastVadProb = 0f;
-        bool gtcrnStateClean = true;
-        bool voxStateClean = true;
-        bool prevEffectiveVoxActive = false;
-        float inputEnvRms = 0f;
-        bool useGtcrnPreVad = false;
-
-        long lastTelemetryTick = Stopwatch.GetTimestamp();
-        double ticksToMs = 1000.0 / Stopwatch.Frequency;
-
-        double smoothedTotalInfMs = 0.0;
-        double smoothedVadInfMs = 0.0;
-        double smoothedGtcrnInfMs = 0.0;
-        double smoothedVoxLockInfMs = 0.0;
-        float lastInputRms = 0f;
-        float lastInputPeak = 0f;
-        float lastOutputRms = 0f;
-        float lastOutputPeak = 0f;
-
-        long lastObservedUnderruns = 0;
-        int adaptiveExtraMs = 0;
-        int stableCushionHops = 0;
-        double hopAccumComputeMs = 0.0;
-        int consecutiveHighLoadChunks = 0;
-        bool escapedCoreCage = false;
-        int lowLoadRecoveryHops = 0;
-        int consecutiveOverbudgetChunks = 0;
-        int overloadBypassHopsRemaining = 0;
 
         try
         {
+            try
+            {
+                ApplyAffinityOnDspThread(mmcssScope);
+                _vadStage?.Warmup();
+                _gtcrnStage?.Warmup();
+                _voxLockBackend?.Warmup();
+            }
+            finally
+            {
+                try { _dspWarmupReady.Set(); } catch (ObjectDisposedException) { }
+            }
+
+            int vadAccumOffset = 0;
+            int voxStagingCount = 0;
+            int hangoverRemaining = 0;
+            int consecutiveSilenceFrames = 0;
+            bool vadSpeechActive = true;
+            bool wasVadGated = false;
+            bool hasHeldSilenceHop = false;
+            bool heldHopPreDenoised = false;
+            float lastVadProb = 0f;
+            bool gtcrnStateClean = true;
+            bool voxStateClean = true;
+            bool prevEffectiveVoxActive = false;
+            float inputEnvRms = 0f;
+            bool useGtcrnPreVad = false;
+
+            long lastTelemetryTick = Stopwatch.GetTimestamp();
+            double ticksToMs = 1000.0 / Stopwatch.Frequency;
+
+            double smoothedTotalInfMs = 0.0;
+            double smoothedVadInfMs = 0.0;
+            double smoothedGtcrnInfMs = 0.0;
+            double smoothedVoxLockInfMs = 0.0;
+            float lastInputRms = 0f;
+            float lastInputPeak = 0f;
+            float lastOutputRms = 0f;
+            float lastOutputPeak = 0f;
+
+            long lastObservedUnderruns = 0;
+            int adaptiveExtraMs = 0;
+            int stableCushionHops = 0;
+            double hopAccumComputeMs = 0.0;
+            int consecutiveHighLoadChunks = 0;
+            bool escapedCoreCage = false;
+            int lowLoadRecoveryHops = 0;
+            int consecutiveOverbudgetChunks = 0;
+            int overloadBypassHopsRemaining = 0;
+
             while (!token.IsCancellationRequested && _isRunning)
             {
                 if (_affinityUpdatePending)
@@ -706,8 +874,14 @@ public sealed class AudioPipelineEngine : IDisposable
                     }
 
                     lastInputRms = WasapiPcmConverter.ComputeRmsAndPeak(_hopInput256, out lastInputPeak);
+                    if (!float.IsFinite(lastInputRms)) lastInputRms = 0f;
+                    if (!float.IsFinite(lastInputPeak)) lastInputPeak = 0f;
 
                     // Track background noise floor during gated silence so noisy rooms enable GTCRN-before-VAD.
+                    if (!float.IsFinite(inputEnvRms))
+                    {
+                        inputEnvRms = 0f;
+                    }
                     if (!vadSpeechActive)
                     {
                         inputEnvRms = inputEnvRms == 0f
@@ -744,8 +918,10 @@ public sealed class AudioPipelineEngine : IDisposable
                     ReadOnlySpan<float> hopForVad = _hopInput256;
 
                     // Run GTCRN ahead of Silero-VAD when speech is active or background noise floor is high,
-                    // keeping the denoised hop to avoid running GTCRN twice on the same frame.
-                    if (gtcrnAvailable && (vadSpeechActive || !vadEnabled || useGtcrnPreVad))
+                    // skipping when an un-denoised held Hop 1 must be processed before Hop 2 to preserve STFT order.
+                    if (gtcrnAvailable &&
+                        (vadSpeechActive || !vadEnabled || useGtcrnPreVad) &&
+                        !(hasHeldSilenceHop && !heldHopPreDenoised))
                     {
                         long tGtcrn = Stopwatch.GetTimestamp();
                         _gtcrnStage!.ProcessFrame(_hopInput256, _gtcrnOut256);
@@ -777,6 +953,11 @@ public sealed class AudioPipelineEngine : IDisposable
                             lastVadProb = _vadProbabilityGetter is not null
                                 ? _vadProbabilityGetter()
                                 : Math.Clamp(_vadScratchOut512[0], 0f, 1f);
+                            if (!float.IsFinite(lastVadProb))
+                            {
+                                _vadStage.ResetState();
+                                lastVadProb = 0f;
+                            }
 
                             if (lastVadProb >= _vadThreshold)
                             {
@@ -793,13 +974,6 @@ public sealed class AudioPipelineEngine : IDisposable
                             {
                                 vadSpeechActive = false;
                                 consecutiveSilenceFrames++;
-
-                                if (!voxStateClean)
-                                {
-                                    _voxLockBackend?.ResetState();
-                                    voxStagingCount = 0;
-                                    voxStateClean = true;
-                                }
 
                                 if (consecutiveSilenceFrames >= SilenceResetThresholdFrames && !gtcrnStateClean && !useGtcrnPreVad)
                                 {
@@ -852,20 +1026,9 @@ public sealed class AudioPipelineEngine : IDisposable
                             ApplyAffinityOnDspThread(mmcssScope);
                         }
 
-                        if (voxStagingCount > 0)
-                        {
-                            int stagedHops = voxStagingCount / HopSizeSamples;
-                            voxStagingCount = 0;
-                            Array.Clear(_hopOutput256);
-                            for (int s = 0; s < stagedHops; s++)
-                            {
-                                WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
-                            }
-                        }
-
                         if (!wasVadGated)
                         {
-                            // Smooth cosine fade-out on gate close to avoid audible clicks, then reset VoxLock state.
+                            // 1. Emit smooth cosine fade-out FIRST while preserving _lastEmittedSample16k anchor.
                             wasVadGated = true;
                             Array.Clear(_hopOutput256);
                             float anchor = _lastEmittedSample16k;
@@ -884,29 +1047,62 @@ public sealed class AudioPipelineEngine : IDisposable
                             _lastEmittedSample16k = 0f;
                             Array.Clear(_voxPreloadHistory384);
 
+                            // 2. Compensate any staged K=4 half-chunk with digital silence to keep exact 1:1 sample conservation.
+                            if (voxStagingCount > 0)
+                            {
+                                int stagedHops = voxStagingCount / HopSizeSamples;
+                                voxStagingCount = 0;
+                                Array.Clear(_hopOutput256);
+                                for (int s = 0; s < stagedHops; s++)
+                                {
+                                    WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                                }
+                            }
+
+                            // 3. Reset VoxLock recurrent & OLA buffers cleanly after fade-out and silence flush.
                             if (!voxStateClean)
                             {
                                 _voxLockBackend?.ResetState();
                                 voxStateClean = true;
                             }
                         }
-                        else if (vadAccumOffset == HopSizeSamples && !hasHeldSilenceHop)
-                        {
-                            // Hold the first half-frame (256 samples) instead of emitting premature silence, preserving 1:1 sample conservation for VAD wake-up pre-roll.
-                            hasHeldSilenceHop = true;
-                        }
                         else
                         {
-                            Array.Clear(_hopOutput256);
-                            lastOutputRms = 0f;
-                            lastOutputPeak = 0f;
-                            if (hasHeldSilenceHop)
+                            if (voxStagingCount > 0)
                             {
-                                hasHeldSilenceHop = false;
-                                WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                                int stagedHops = voxStagingCount / HopSizeSamples;
+                                voxStagingCount = 0;
+                                Array.Clear(_hopOutput256);
+                                for (int s = 0; s < stagedHops; s++)
+                                {
+                                    WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                                }
                             }
 
-                            WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                            if (!voxStateClean)
+                            {
+                                _voxLockBackend?.ResetState();
+                                voxStateClean = true;
+                            }
+
+                            if (vadAccumOffset == HopSizeSamples && !hasHeldSilenceHop)
+                            {
+                                // Hold the first half-frame (256 samples) instead of emitting premature silence, preserving 1:1 sample conservation for VAD wake-up pre-roll.
+                                hasHeldSilenceHop = true;
+                            }
+                            else
+                            {
+                                Array.Clear(_hopOutput256);
+                                lastOutputRms = 0f;
+                                lastOutputPeak = 0f;
+                                if (hasHeldSilenceHop)
+                                {
+                                    hasHeldSilenceHop = false;
+                                    WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                                }
+
+                                WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
+                            }
                         }
                     }
                     else
@@ -918,7 +1114,8 @@ public sealed class AudioPipelineEngine : IDisposable
                             Request16kCrossfade(64);
                         }
 
-                        // Flush any staged VoxLock samples smoothly if VoxLock was disabled mid-speech.
+                        // Flush any staged VoxLock samples smoothly if VoxLock was disabled mid-speech,
+                        // or prime overlap history + crossfade when VoxLock transitions OFF -> ON live.
                         if (prevEffectiveVoxActive && !effectiveVoxActive && voxStagingCount > 0)
                         {
                             int stagedHops = voxStagingCount / HopSizeSamples;
@@ -935,6 +1132,14 @@ public sealed class AudioPipelineEngine : IDisposable
                             }
                             voxStagingCount = 0;
                             _voxLockBackend?.SoftResetStreamingBuffers();
+                        }
+                        else if (!prevEffectiveVoxActive && effectiveVoxActive)
+                        {
+                            if (_voxLockBackend is VoiceLockStudio.Services.Backends.VoxLockOnnxBackend voxBackend)
+                            {
+                                voxBackend.PrimeOverlapHistory(_voxPreloadHistory384);
+                            }
+                            Request16kCrossfade(64);
                         }
                         prevEffectiveVoxActive = effectiveVoxActive;
 
@@ -1145,7 +1350,7 @@ public sealed class AudioPipelineEngine : IDisposable
                         lastTelemetryTick = nowTick;
                         double algorithmicLatencyMs = ComputeTotalLatencyMs(effectiveVoxActive);
                         string coreDesc = Volatile.Read(ref _activeCoreDescription);
-                        ulong coreMask = unchecked((ulong)Volatile.Read(ref _activeCoreMask));
+                        ulong coreMask = unchecked((ulong)Interlocked.Read(ref _activeCoreMask));
 
                         PublishTelemetry(new TelemetrySnapshot(
                             TimestampUtc: DateTimeOffset.UtcNow,
@@ -1174,16 +1379,7 @@ public sealed class AudioPipelineEngine : IDisposable
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {
-            _isRunning = false;
-            Interlocked.Exchange(ref _processAudioBoostScope, null)?.Dispose();
-            PublishTelemetry(LatestTelemetry with
-            {
-                TimestampUtc = DateTimeOffset.UtcNow,
-                State = PipelineRunState.Faulted,
-                StatusText = $"DSP error: {ex.Message}"
-            }, forceEvent: true);
-
-            PipelineFaulted?.Invoke(this, ex);
+            HandleFatalPipelineFault($"DSP error: {ex.Message}", ex);
         }
     }
 
@@ -1220,7 +1416,7 @@ public sealed class AudioPipelineEngine : IDisposable
         mmcssScope?.ReinforcePriority();
         _voxLockBackend?.UpdateCpuAffinity(result.AppliedMask, result.ProcessorGroup);
         Volatile.Write(ref _activeCoreDescription, result.Description);
-        Volatile.Write(ref _activeCoreMask, unchecked((long)result.AppliedMask));
+        Interlocked.Exchange(ref _activeCoreMask, unchecked((long)result.AppliedMask));
         Volatile.Write(ref _activeProcessorGroup, result.ProcessorGroup);
     }
 
@@ -1512,7 +1708,11 @@ public sealed class AudioPipelineEngine : IDisposable
         int primarySamples = _primaryOutResampler.Process(samples16k, _primaryOutScratch);
         if (primarySamples > 0)
         {
-            _primaryOutRing.Write(_primaryOutScratch.AsSpan(0, primarySamples));
+            int writtenPrimary = _primaryOutRing.Write(_primaryOutScratch.AsSpan(0, primarySamples));
+            if (writtenPrimary < primarySamples)
+            {
+                Interlocked.Increment(ref _bufferOverruns);
+            }
         }
 
         if (_monitorLoopbackEnabled && !_monitorSharesPrimaryDevice)
@@ -1521,9 +1721,12 @@ public sealed class AudioPipelineEngine : IDisposable
             {
                 if (_monitorOut is not null)
                 {
-                    if (_monitorRenderRate == _primaryRenderRate && primarySamples > 0)
+                    if (_monitorRenderRate == _primaryRenderRate)
                     {
-                        _monitorOutRing.Write(_primaryOutScratch.AsSpan(0, primarySamples));
+                        if (primarySamples > 0)
+                        {
+                            _monitorOutRing.Write(_primaryOutScratch.AsSpan(0, primarySamples));
+                        }
                     }
                     else
                     {
@@ -1605,15 +1808,16 @@ public sealed class AudioPipelineEngine : IDisposable
             ?? (_voxLockEnabled && _voxLockBackend is { IsInitialized: true, IsSessionLoaded: true, HasEnrolledVoiceprint: true });
 
         // Framing + STFT overlap latency:
-        // - VoxLock active: 24 ms STFT OLA + chunk frame (32 ms at K=4), where 16 ms hops accumulate inside the frame.
-        // - GTCRN only: 16 ms hop framing + 16 ms STFT lookahead.
-        // - Bypass / VAD only: 16 ms hop framing.
+        // - Base hop framing: 16 ms (or VoxLock chunk frame when > 16 ms).
+        // - GTCRN STFT lookahead: +16 ms whenever GTCRN is active in series.
+        // - VoxLock STFT OLA: +24 ms whenever VoxLock is active.
+        bool gtcrnActive = _gtcrnEnabled && _gtcrnStage is { IsInitialized: true };
         if (voxCurrentlyActive && _voxLockBackend is not null)
         {
             double frameMs = _voxLockBackend.FrameSizeSamples * 1000.0 / DspSampleRate;
-            algoMs += 24.0 + Math.Max(16.0, frameMs);
+            algoMs += 24.0 + Math.Max(16.0, frameMs) + (gtcrnActive ? 16.0 : 0.0);
         }
-        else if (_gtcrnEnabled && _gtcrnStage is { IsInitialized: true })
+        else if (gtcrnActive)
         {
             algoMs += 16.0 + 16.0;
         }
@@ -1656,13 +1860,17 @@ public sealed class AudioPipelineEngine : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_lifecycleLock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            StopInternalLocked();
         }
 
-        _disposed = true;
-        Stop();
         _dspWorkSignal.Dispose();
         _dspWarmupReady.Dispose();
     }
@@ -1764,6 +1972,7 @@ public sealed class AudioPipelineEngine : IDisposable
         private readonly Func<long>? _onUnderrun;
         private readonly int _sampleRate;
         private readonly float[] _monoScratch = new float[16384];
+        private readonly object _watermarkLock = new();
 
         private int _basePrebufferSamples;
         private int _baseMaxBacklogSamples;
@@ -1775,6 +1984,7 @@ public sealed class AudioPipelineEngine : IDisposable
         private bool _hasStartedStreaming;
         private int _consecutiveEmptyReads;
         private float _lastSampleValue;
+        private float _fadeInAnchor;
         private int _fadeInSamplesRemaining;
 
         public RingBufferWaveProvider(
@@ -1795,26 +2005,34 @@ public sealed class AudioPipelineEngine : IDisposable
 
         public void SetBaseCushionMs(int prebufferMs, int maxBacklogMs)
         {
-            int maxSamples = Math.Max(1024, (_sampleRate * maxBacklogMs) / 1000);
-            int prebufferSamples = Math.Clamp((_sampleRate * prebufferMs) / 1000, 256, maxSamples);
-            Volatile.Write(ref _baseMaxBacklogSamples, maxSamples);
-            Volatile.Write(ref _basePrebufferSamples, prebufferSamples);
-            RecomputeDynamicWatermarks();
+            lock (_watermarkLock)
+            {
+                int capacityCeiling = Math.Max(1024, _ring.Capacity - Math.Min(2048, _ring.Capacity / 8));
+                int maxSamples = Math.Clamp((_sampleRate * maxBacklogMs) / 1000, 1024, capacityCeiling);
+                int prebufferSamples = Math.Clamp((_sampleRate * prebufferMs) / 1000, 256, maxSamples);
+                Volatile.Write(ref _baseMaxBacklogSamples, maxSamples);
+                Volatile.Write(ref _basePrebufferSamples, prebufferSamples);
+                RecomputeDynamicWatermarksLocked();
+            }
         }
 
         public void SetAdaptiveCushionMs(int extraMs)
         {
-            Volatile.Write(ref _adaptiveExtraMs, Math.Clamp(extraMs, 0, 48));
-            RecomputeDynamicWatermarks();
+            lock (_watermarkLock)
+            {
+                Volatile.Write(ref _adaptiveExtraMs, Math.Clamp(extraMs, 0, 48));
+                RecomputeDynamicWatermarksLocked();
+            }
         }
 
-        private void RecomputeDynamicWatermarks()
+        private void RecomputeDynamicWatermarksLocked()
         {
+            int capacityCeiling = Math.Max(1024, _ring.Capacity - Math.Min(2048, _ring.Capacity / 8));
             int basePre = Volatile.Read(ref _basePrebufferSamples);
             int baseMax = Volatile.Read(ref _baseMaxBacklogSamples);
             int extraMs = Volatile.Read(ref _adaptiveExtraMs);
 
-            int maxFloor = Math.Max(1024, baseMax + (_sampleRate * 48) / 1000);
+            int maxFloor = Math.Clamp(baseMax + (_sampleRate * 48) / 1000, 1024, capacityCeiling);
             int target = basePre + (_sampleRate * extraMs) / 1000;
             int max = Math.Max(target + (_sampleRate * 24) / 1000, baseMax + (_sampleRate * extraMs) / 1000);
 
@@ -1845,6 +2063,7 @@ public sealed class AudioPipelineEngine : IDisposable
 
                 _isInitialPrebuffering = false;
                 _consecutiveEmptyReads = 0;
+                _fadeInAnchor = _lastSampleValue;
                 _fadeInSamplesRemaining = CrossfadeSamples;
             }
 
@@ -1855,6 +2074,8 @@ public sealed class AudioPipelineEngine : IDisposable
             if (avail > maxBacklog)
             {
                 _ring.Skip(avail - targetBacklog);
+                _fadeInAnchor = _lastSampleValue;
+                _fadeInSamplesRemaining = CrossfadeSamples;
             }
 
             int framesRemaining = totalFrames;
@@ -1882,6 +2103,7 @@ public sealed class AudioPipelineEngine : IDisposable
                     ApplyFadeOutAndClear(span.Slice(read), tailStart);
 
                     _lastSampleValue = 0f;
+                    _fadeInAnchor = 0f;
                     _fadeInSamplesRemaining = CrossfadeSamples;
 
                     if (read == 0)
@@ -1944,7 +2166,7 @@ public sealed class AudioPipelineEngine : IDisposable
         {
             int count = Math.Min(samples.Length, _fadeInSamplesRemaining);
             int startStep = CrossfadeSamples - _fadeInSamplesRemaining;
-            float anchor = _lastSampleValue;
+            float anchor = _fadeInAnchor;
 
             for (int i = 0; i < count; i++)
             {

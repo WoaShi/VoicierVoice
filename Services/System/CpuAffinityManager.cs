@@ -56,17 +56,29 @@ public sealed class CpuAffinityManager
     private static bool _powerThrottlingDisabled;
     private static bool _timerResolutionActive;
 
-    private CpuTopologyInfo? _cachedTopology;
+    private static readonly object TopologyCacheLock = new();
+    private static volatile CpuTopologyInfo? _cachedTopology;
 
     public CpuTopologyInfo GetTopology(bool refresh = false)
     {
-        if (!refresh && _cachedTopology is not null)
+        CpuTopologyInfo? cached = _cachedTopology;
+        if (!refresh && cached is not null)
         {
-            return _cachedTopology;
+            return cached;
         }
 
-        _cachedTopology = QueryTopologyCore();
-        return _cachedTopology;
+        lock (TopologyCacheLock)
+        {
+            cached = _cachedTopology;
+            if (!refresh && cached is not null)
+            {
+                return cached;
+            }
+
+            cached = QueryTopologyCore();
+            _cachedTopology = cached;
+            return cached;
+        }
     }
 
     /// <summary>
@@ -131,7 +143,7 @@ public sealed class CpuAffinityManager
         return topology.RecommendedCoreMask;
     }
 
-    private static bool TryGetPerformanceCoresMask(
+    internal static bool TryGetPerformanceCoresMask(
         CpuTopologyInfo topology,
         out ulong pCoreMask,
         out ushort pCoreGroup,
@@ -146,7 +158,8 @@ public sealed class CpuAffinityManager
             return false;
         }
 
-        PhysicalCoreInfo? firstPCore = topology.PhysicalCores.FirstOrDefault(c => !c.IsEfficiencyCore);
+        byte maxEff = topology.PhysicalCores.Max(c => c.EfficiencyClass);
+        PhysicalCoreInfo? firstPCore = topology.PhysicalCores.FirstOrDefault(c => c.EfficiencyClass == maxEff);
         if (firstPCore is null)
         {
             return false;
@@ -155,7 +168,7 @@ public sealed class CpuAffinityManager
         pCoreGroup = firstPCore.ProcessorGroup;
         foreach (PhysicalCoreInfo core in topology.PhysicalCores)
         {
-            if (!core.IsEfficiencyCore && core.ProcessorGroup == pCoreGroup)
+            if (core.EfficiencyClass == maxEff && core.ProcessorGroup == pCoreGroup)
             {
                 pCoreMask |= core.LogicalProcessorMask;
                 pCoreCount++;
@@ -834,6 +847,10 @@ public sealed class CpuAffinityManager
         byte minEff = rawCores.Min(c => c.EfficiencyClass);
         byte maxEff = rawCores.Max(c => c.EfficiencyClass);
         bool isHeterogeneous = maxEff > minEff;
+        byte[] distinctEffs = rawCores.Select(c => c.EfficiencyClass).Distinct().Order().ToArray();
+        // On 3-tier hybrid CPUs (e.g. Intel Core Ultra: LP-E=0, Compute-E=1, P-Core=2),
+        // target Compute E-Cores (highest tier below P-Core) instead of L3-less SoC LP-E cores.
+        byte recommendedEff = distinctEffs.Length >= 3 ? distinctEffs[^2] : minEff;
 
         ushort recommendedGroup;
         ulong recommendedMask = 0;
@@ -841,11 +858,11 @@ public sealed class CpuAffinityManager
 
         if (isHeterogeneous)
         {
-            // Prefer the group containing E-Cores (usually Group 0).
-            recommendedGroup = rawCores.First(c => c.EfficiencyClass == minEff).Group;
+            // Prefer the group containing the target E-Core tier (usually Group 0).
+            recommendedGroup = rawCores.First(c => c.EfficiencyClass == recommendedEff).Group;
             foreach (var core in rawCores)
             {
-                if (core.EfficiencyClass == minEff && core.Group == recommendedGroup)
+                if (core.EfficiencyClass == recommendedEff && core.Group == recommendedGroup)
                 {
                     recommendedMask |= core.Mask;
                 }
@@ -899,9 +916,9 @@ public sealed class CpuAffinityManager
             var indices = new List<int>(4);
             ExtractBitIndices(mask, indices);
 
-            bool isECore = isHeterogeneous && eff == minEff;
+            bool isECore = isHeterogeneous && eff < maxEff;
             bool isRecommended = isHeterogeneous
-                ? (isECore && group == recommendedGroup)
+                ? (eff == recommendedEff && group == recommendedGroup)
                 : indices.Any(lp => tailLogicalSet.Contains((group, lp)));
             bool isSmt = (flags & LtpPcSmt) != 0 || indices.Count > 1;
 
@@ -910,7 +927,7 @@ public sealed class CpuAffinityManager
                 : $"LP {string.Join(',', indices)}";
 
             string roleTag = isHeterogeneous
-                ? (isECore ? "E-Core" : "P-Core")
+                ? (eff == maxEff ? "P-Core" : (distinctEffs.Length >= 3 && eff == minEff ? "LP-E" : "E-Core"))
                 : (isRecommended ? "Tail" : "Core");
 
             string groupPrefix = distinctGroups.Count > 1 ? $"G{group} " : string.Empty;
@@ -1000,7 +1017,7 @@ public sealed class CpuAffinityManager
 
         if (isHeterogeneous)
         {
-            int eCoreCount = cores.Count(c => c.IsEfficiencyCore && c.ProcessorGroup == group);
+            int eCoreCount = cores.Count(c => c.IsRecommended && c.ProcessorGroup == group);
             return $"Auto E-Cores ({eCoreCount} cores, LP {lpList})";
         }
 

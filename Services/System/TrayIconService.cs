@@ -49,6 +49,9 @@ public sealed class TrayIconService : IDisposable
 
     private string _tooltipText = AppStrings.Current.TrayReadyTip;
     private string? _lastStatusText;
+    private string? _lastAppliedTooltip;
+    private bool _lastAppliedRunning;
+    private bool _hasAppliedStatus;
     private bool _isRunning;
     private bool _iconAdded;
     private bool _disposed;
@@ -79,6 +82,15 @@ public sealed class TrayIconService : IDisposable
 
         _messageWindow = new HwndSource(parameters);
         _messageWindow.AddHook(WndProc);
+        if (_taskbarCreatedMsg != 0 && _messageWindow.Handle != IntPtr.Zero)
+        {
+            // Allow TaskbarCreated broadcast from Explorer even if VoicierVoice runs elevated (UIPI).
+            _ = NativeMethods.ChangeWindowMessageFilterEx(
+                _messageWindow.Handle,
+                _taskbarCreatedMsg,
+                NativeMethods.MsgfltAllow,
+                IntPtr.Zero);
+        }
 
         AddTrayIcon();
     }
@@ -94,9 +106,18 @@ public sealed class TrayIconService : IDisposable
             return;
         }
 
+        string nextTooltip = AppStrings.Current.FormatTrayTooltip(statusText, isRunning);
         _isRunning = isRunning;
         _lastStatusText = statusText;
-        _tooltipText = AppStrings.Current.FormatTrayTooltip(statusText, isRunning);
+        _tooltipText = nextTooltip;
+
+        if (_iconAdded &&
+            _hasAppliedStatus &&
+            _lastAppliedRunning == isRunning &&
+            string.Equals(_lastAppliedTooltip, nextTooltip, StringComparison.Ordinal))
+        {
+            return;
+        }
 
         ApplyIconAndTooltip();
     }
@@ -108,9 +129,18 @@ public sealed class TrayIconService : IDisposable
             return;
         }
 
-        _tooltipText = string.IsNullOrWhiteSpace(_lastStatusText)
+        string nextTooltip = string.IsNullOrWhiteSpace(_lastStatusText)
             ? AppStrings.Current.TrayReadyTip
             : AppStrings.Current.FormatTrayTooltip(_lastStatusText, _isRunning);
+        _tooltipText = nextTooltip;
+
+        if (_iconAdded &&
+            _hasAppliedStatus &&
+            _lastAppliedRunning == _isRunning &&
+            string.Equals(_lastAppliedTooltip, nextTooltip, StringComparison.Ordinal))
+        {
+            return;
+        }
 
         ApplyIconAndTooltip();
     }
@@ -124,7 +154,18 @@ public sealed class TrayIconService : IDisposable
         }
 
         var data = CreateNotifyIconData(NifIcon | NifTip | NifShowTip);
-        NativeMethods.Shell_NotifyIconW(NimModify, ref data);
+        if (NativeMethods.Shell_NotifyIconW(NimModify, ref data))
+        {
+            _lastAppliedRunning = _isRunning;
+            _lastAppliedTooltip = _tooltipText;
+            _hasAppliedStatus = true;
+            return;
+        }
+
+        // Explorer may have restarted without delivering TaskbarCreated; re-register icon.
+        _iconAdded = false;
+        _hasAppliedStatus = false;
+        AddTrayIcon();
     }
 
     private void AddTrayIcon()
@@ -136,6 +177,12 @@ public sealed class TrayIconService : IDisposable
 
         var data = CreateNotifyIconData(NifMessage | NifIcon | NifTip | NifShowTip);
         _iconAdded = NativeMethods.Shell_NotifyIconW(NimAdd, ref data);
+        if (_iconAdded)
+        {
+            _lastAppliedRunning = _isRunning;
+            _lastAppliedTooltip = _tooltipText;
+            _hasAppliedStatus = true;
+        }
     }
 
     private NativeMethods.NotifyIconData CreateNotifyIconData(uint flags)
@@ -198,11 +245,11 @@ public sealed class TrayIconService : IDisposable
 
         try
         {
-            NativeMethods.AppendMenuW(menu, MfString, CmdShowWindow, AppStrings.Current.TrayShowWindow);
+            NativeMethods.AppendMenuW(menu, MfString, (UIntPtr)CmdShowWindow, AppStrings.Current.TrayShowWindow);
             uint toggleFlags = MfString | (_isRunning ? MfChecked : MfUnchecked);
-            NativeMethods.AppendMenuW(menu, toggleFlags, CmdTogglePipeline, AppStrings.Current.TrayTogglePipeline);
-            NativeMethods.AppendMenuW(menu, MfSeparator, 0, string.Empty);
-            NativeMethods.AppendMenuW(menu, MfString, CmdExit, AppStrings.Current.TrayExit);
+            NativeMethods.AppendMenuW(menu, toggleFlags, (UIntPtr)CmdTogglePipeline, AppStrings.Current.TrayTogglePipeline);
+            NativeMethods.AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
+            NativeMethods.AppendMenuW(menu, MfString, (UIntPtr)CmdExit, AppStrings.Current.TrayExit);
 
             NativeMethods.GetCursorPos(out NativeMethods.Point pt);
             NativeMethods.SetForegroundWindow(_messageWindow.Handle);
@@ -332,10 +379,15 @@ public sealed class TrayIconService : IDisposable
 
             if (colorBitmap == IntPtr.Zero || bitsPtr == IntPtr.Zero)
             {
+                if (colorBitmap != IntPtr.Zero)
+                {
+                    NativeMethods.DeleteObject(colorBitmap);
+                }
                 return IntPtr.Zero;
             }
 
-            IntPtr maskBitmap = NativeMethods.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+            byte* zeroMask = stackalloc byte[size * 4];
+            IntPtr maskBitmap = NativeMethods.CreateBitmap(size, size, 1, 1, (IntPtr)zeroMask);
             try
             {
                 Marshal.Copy(buffer, 0, bitsPtr, buffer.Length);
@@ -391,10 +443,15 @@ public sealed class TrayIconService : IDisposable
 
         if (colorBitmap == IntPtr.Zero || bitsPtr == IntPtr.Zero)
         {
+            if (colorBitmap != IntPtr.Zero)
+            {
+                NativeMethods.DeleteObject(colorBitmap);
+            }
             return IntPtr.Zero;
         }
 
-        IntPtr maskBitmap = NativeMethods.CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+        byte* zeroMask = stackalloc byte[size * 4];
+        IntPtr maskBitmap = NativeMethods.CreateBitmap(size, size, 1, 1, (IntPtr)zeroMask);
         try
         {
             uint* pixels = (uint*)bitsPtr.ToPointer();
@@ -610,9 +667,15 @@ public sealed class TrayIconService : IDisposable
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr CreatePopupMenu();
 
+        public const uint MsgfltAllow = 1;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, uint uIDNewItem, string lpNewItem);
+        public static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

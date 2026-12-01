@@ -104,9 +104,13 @@ public static class OnnxSessionFactory
         string? modelsRootDirectory,
         ComputeBackend requestedBackend,
         int intraOpNumThreads = 1,
-        bool allowSpinning = false)
+        bool allowSpinning = false,
+        int? cpuFallbackIntraOpThreads = null,
+        bool? cpuFallbackAllowSpinning = null)
     {
         int safeThreads = Math.Clamp(intraOpNumThreads, 1, 8);
+        int safeFallbackThreads = Math.Clamp(cpuFallbackIntraOpThreads ?? safeThreads, 1, 8);
+        bool safeFallbackSpinning = cpuFallbackAllowSpinning ?? allowSpinning;
         ModelEntry entry = ResolveModelEntry(manifest, modelFilenameOrPath);
         string root = string.IsNullOrWhiteSpace(modelsRootDirectory)
             ? AppContext.BaseDirectory
@@ -123,36 +127,43 @@ public static class OnnxSessionFactory
         if (requestedBackend == ComputeBackend.Cuda)
         {
             string? cudaFallbackReason = null;
-            try
+            if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
             {
-                EnsureCudaDllSearchPath();
-                using SessionOptions cudaOptions = CreateBaseSessionOptions(safeThreads, allowSpinning: false);
-                using var cudaProviderOptions = new OrtCUDAProviderOptions();
-                cudaProviderOptions.UpdateOptions(new Dictionary<string, string>(StringComparer.Ordinal)
+                cudaFallbackReason = $"CUDA EP is not supported on ARM64 for '{entry.Filename}'; fell back to CPU.";
+            }
+            else
+            {
+                try
                 {
-                    ["device_id"] = "0",
-                    ["cudnn_conv_algo_search"] = "HEURISTIC",
-                    ["do_copy_in_default_stream"] = "1",
-                    ["arena_extend_strategy"] = "kSameAsRequested"
-                });
-                cudaOptions.AppendExecutionProvider_CUDA(cudaProviderOptions);
+                    EnsureCudaDllSearchPath();
+                    using SessionOptions cudaOptions = CreateBaseSessionOptions(safeThreads, allowSpinning: false);
+                    using var cudaProviderOptions = new OrtCUDAProviderOptions();
+                    cudaProviderOptions.UpdateOptions(new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["device_id"] = "0",
+                        ["cudnn_conv_algo_search"] = "HEURISTIC",
+                        ["do_copy_in_default_stream"] = "1",
+                        ["arena_extend_strategy"] = "kSameAsRequested"
+                    });
+                    cudaOptions.AppendExecutionProvider_CUDA(cudaProviderOptions);
 
-                var cudaSession = new InferenceSession(fullPath, cudaOptions);
-                return new OnnxSessionResult(
-                    session: cudaSession,
-                    modelEntry: entry,
-                    resolvedModelPath: fullPath,
-                    requestedBackend: requestedBackend,
-                    activeBackend: ComputeBackend.Cuda,
-                    activeProviderName: CudaProviderName,
-                    fallbackMessage: null);
-            }
-            catch (Exception ex)
-            {
-                cudaFallbackReason = $"CUDA EP init failed for '{entry.Filename}' ({ex.Message}); fell back to CPU.";
+                    var cudaSession = new InferenceSession(fullPath, cudaOptions);
+                    return new OnnxSessionResult(
+                        session: cudaSession,
+                        modelEntry: entry,
+                        resolvedModelPath: fullPath,
+                        requestedBackend: requestedBackend,
+                        activeBackend: ComputeBackend.Cuda,
+                        activeProviderName: CudaProviderName,
+                        fallbackMessage: null);
+                }
+                catch (Exception ex)
+                {
+                    cudaFallbackReason = $"CUDA EP init failed for '{entry.Filename}' ({ex.Message}); fell back to CPU.";
+                }
             }
 
-            using SessionOptions fallbackCpuOptions = CreateBaseSessionOptions(safeThreads, allowSpinning);
+            using SessionOptions fallbackCpuOptions = CreateBaseSessionOptions(safeFallbackThreads, safeFallbackSpinning);
             var fallbackSession = new InferenceSession(fullPath, fallbackCpuOptions);
             return new OnnxSessionResult(
                 session: fallbackSession,
@@ -246,13 +257,21 @@ public static class OnnxSessionFactory
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR
         };
-        opts.AddSessionConfigEntry("session.set_denormal_as_zero", "1");
-        opts.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
-        if (!allowSpinning || intraOpNumThreads <= 1)
+        try
         {
-            opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            opts.AddSessionConfigEntry("session.set_denormal_as_zero", "1");
+            opts.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
+            if (!allowSpinning || intraOpNumThreads <= 1)
+            {
+                opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            }
+            return opts;
         }
-        return opts;
+        catch
+        {
+            opts.Dispose();
+            throw;
+        }
     }
 
     private static void EnsureCudaDllSearchPath()
@@ -264,25 +283,58 @@ public static class OnnxSessionFactory
                 return;
             }
 
-            if (Directory.Exists(DefaultCuda118BinDirectory))
+            string? cuda118Bin = ResolveCuda118BinDirectory();
+            if (!string.IsNullOrEmpty(cuda118Bin))
             {
                 // Prepend CUDA 11.8 bin before newer CUDA toolkits (e.g. 13.x) so ORT 1.17.1 resolves
                 // cudart64_110 / cublas64_11 / cufft64_10 / cudnn64_8 reliably.
                 string currentPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-                if (!currentPath.StartsWith(DefaultCuda118BinDirectory, StringComparison.OrdinalIgnoreCase))
+                if (!currentPath.StartsWith(cuda118Bin, StringComparison.OrdinalIgnoreCase))
                 {
                     string updatedPath = string.IsNullOrEmpty(currentPath)
-                        ? DefaultCuda118BinDirectory
-                        : $"{DefaultCuda118BinDirectory};{currentPath}";
+                        ? cuda118Bin
+                        : $"{cuda118Bin};{currentPath}";
                     Environment.SetEnvironmentVariable("PATH", updatedPath);
                 }
 
-                NativeMethods.SetDllDirectory(DefaultCuda118BinDirectory);
+                _ = NativeMethods.SetDllDirectory(cuda118Bin);
             }
 
             _cudaPathInitialized = true;
         }
     }
+
+    private static string? ResolveCuda118BinDirectory()
+    {
+        string?[] candidates =
+        [
+            CombineIfSet(Environment.GetEnvironmentVariable("CUDA_PATH_V11_8"), "bin"),
+            CombineIfSet(Environment.GetEnvironmentVariable("CUDA_PATH"), "bin"),
+            DefaultCuda118BinDirectory
+        ];
+
+        foreach (string? dir in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(dir) &&
+                File.Exists(Path.Combine(dir, "cudart64_110.dll")))
+            {
+                return dir;
+            }
+        }
+
+        foreach (string? dir in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                return dir;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? CombineIfSet(string? root, string child) =>
+        string.IsNullOrWhiteSpace(root) ? null : Path.Combine(root.Trim(), child);
 
     private static class NativeMethods
     {

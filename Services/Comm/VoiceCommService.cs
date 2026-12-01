@@ -41,6 +41,18 @@ public sealed record CommPlatformRuntimeState(
 /// </summary>
 public sealed class VoiceCommService : IDisposable
 {
+    private const int MaxTracksPerSession = 32;
+    private const int MaxCachedSpeakerPrefs = 512;
+
+    private sealed class SpeakerUserPrefs
+    {
+        public bool VadEnabled { get; set; }
+        public bool GtcrnEnabled { get; set; }
+        public bool VoxLockEnabled { get; set; }
+        public float Volume { get; set; } = 1.0f;
+        public bool IsMuted { get; set; }
+    }
+
     private sealed class SessionRuntime
     {
         public required Guid SessionId { get; init; }
@@ -50,9 +62,10 @@ public sealed class VoiceCommService : IDisposable
         public bool InVoiceChannel { get; set; }
         public string ChannelName { get; set; } = string.Empty;
         public string SelfName { get; set; } = string.Empty;
-        public List<CommTrackDto> Tracks { get; set; } = [];
-        public List<CommParticipantDto> Participants { get; set; } = [];
+        public IReadOnlyList<CommTrackDto> Tracks { get; set; } = [];
+        public IReadOnlyList<CommParticipantDto> Participants { get; set; } = [];
         public HashSet<ushort> ActiveTrackSlots { get; set; } = [];
+        public ConcurrentDictionary<ushort, CommAudioTrackContext> TracksBySlot { get; } = new();
     }
 
     private readonly VoiceLockController _mainController;
@@ -65,12 +78,16 @@ public sealed class VoiceCommService : IDisposable
 
     private readonly ConcurrentDictionary<Guid, SessionRuntime> _sessions = new();
     private readonly ConcurrentDictionary<string, CommAudioTrackContext> _trackContexts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SpeakerUserPrefs> _speakerPrefs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<int, Task> _pendingDisposeTasks = new();
+    private int _disposeTaskSeq;
+    private readonly object _trackCreateLock = new();
     private readonly object _settingsLock = new();
     private readonly object _playbackLock = new();
     private readonly Dictionary<VoiceCommPlatform, DateTimeOffset> _lastAutoLaunchUtc = new();
 
     private string? _playingVoiceprintTrackKey;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public VoiceCommService(VoiceLockController mainController, int wsPort = CommWebSocketServer.DefaultPort)
     {
@@ -89,7 +106,7 @@ public sealed class VoiceCommService : IDisposable
         _wsServer.ClientHelloReceived += OnWsClientHello;
         _wsServer.ClientDisconnected += OnWsClientDisconnected;
         _wsServer.StateReceived += OnWsStateReceived;
-        _wsServer.AudioFrameReceived += OnWsAudioFrameReceived;
+        _wsServer.AudioFrameSpanReceived += OnWsAudioFrameSpanReceived;
         _mainController.BackendStateChanged += OnMainBackendStateChanged;
     }
 
@@ -302,6 +319,7 @@ public sealed class VoiceCommService : IDisposable
         string channelName = matching.Select(s => s.ChannelName).FirstOrDefault(c => !string.IsNullOrWhiteSpace(c)) ?? string.Empty;
 
         var speakers = new List<CommSpeakerSnapshot>();
+        string? playingTrackKey = GetPlayingVoiceprintTrackKey();
         foreach (SessionRuntime session in matching)
         {
             if (!session.InVoiceChannel)
@@ -310,7 +328,7 @@ public sealed class VoiceCommService : IDisposable
             }
 
             // Include every active remote audio track context (never self, because RTCPeerConnection receivers are remote only)
-            foreach (CommAudioTrackContext ctx in _trackContexts.Values.Where(c => c.SessionId == session.SessionId).OrderBy(c => c.TrackSlot))
+            foreach (CommAudioTrackContext ctx in session.TracksBySlot.Values.OrderBy(c => c.TrackSlot))
             {
                 speakers.Add(new CommSpeakerSnapshot(
                     TrackKey: ctx.TrackKey,
@@ -332,18 +350,21 @@ public sealed class VoiceCommService : IDisposable
                     RecordingProgress: ctx.RecordingProgress,
                     RecordedSeconds: ctx.RecordedSeconds,
                     HasSavedVoiceprint: ctx.HasSavedVoiceprint,
-                    IsPlayingVoiceprint: IsTrackPlayingVoiceprint(ctx.TrackKey)));
+                    IsPlayingVoiceprint: string.Equals(playingTrackKey, ctx.TrackKey, StringComparison.Ordinal)));
             }
 
             // Also include any DOM-scraped non-self participants who are in channel and don't yet have an active track mapped
             foreach (CommParticipantDto p in session.Participants.Where(p => !p.IsSelf))
             {
+                bool pHasRealId = SpeakerVoiceprintStore.IsUsableSpeakerId(p.SpeakerId);
                 bool alreadyRepresented = speakers.Any(s =>
-                    string.Equals(s.SpeakerId, p.SpeakerId, StringComparison.Ordinal) ||
-                    string.Equals(s.DisplayName, p.DisplayName, StringComparison.OrdinalIgnoreCase));
+                    (pHasRealId && string.Equals(s.SpeakerId, p.SpeakerId, StringComparison.OrdinalIgnoreCase)) ||
+                    ((!pHasRealId || !SpeakerVoiceprintStore.IsUsableSpeakerId(s.SpeakerId)) &&
+                     string.Equals(s.DisplayName, p.DisplayName, StringComparison.OrdinalIgnoreCase)));
                 if (!alreadyRepresented)
                 {
                     string domTrackKey = $"dom:{session.SessionId:N}:{p.SpeakerId}";
+                    SpeakerUserPrefs? prefs = TryGetSpeakerPrefs(platform, p.SpeakerId, p.DisplayName);
                     speakers.Add(new CommSpeakerSnapshot(
                         TrackKey: domTrackKey,
                         Platform: platform,
@@ -352,19 +373,19 @@ public sealed class VoiceCommService : IDisposable
                         AvatarUrl: p.AvatarUrl,
                         Rms: 0f,
                         IsSpeaking: p.IsSpeaking,
-                        VadEnabled: false,
-                        GtcrnEnabled: false,
-                        VoxLockEnabled: false,
-                        Volume: 1.0f,
-                        IsMuted: false,
+                        VadEnabled: prefs?.VadEnabled ?? false,
+                        GtcrnEnabled: prefs?.GtcrnEnabled ?? false,
+                        VoxLockEnabled: prefs?.VoxLockEnabled ?? false,
+                        Volume: prefs?.Volume ?? 1.0f,
+                        IsMuted: prefs?.IsMuted ?? false,
                         IsVoiceprintEnrolled: false,
                         IsEnrolling: false,
                         BufferedSpeechSeconds: 0.0,
                         IsRecordingVoiceprint: false,
                         RecordingProgress: 0.0,
                         RecordedSeconds: 0.0,
-                        HasSavedVoiceprint: SpeakerVoiceprintStore.HasVoiceprint(p.DisplayName),
-                        IsPlayingVoiceprint: IsTrackPlayingVoiceprint(domTrackKey)));
+                        HasSavedVoiceprint: SpeakerVoiceprintStore.HasVoiceprint(platform, p.SpeakerId, p.DisplayName),
+                        IsPlayingVoiceprint: string.Equals(playingTrackKey, domTrackKey, StringComparison.Ordinal)));
                 }
             }
         }
@@ -378,18 +399,153 @@ public sealed class VoiceCommService : IDisposable
         bool? gtcrnEnabled = null,
         bool? voxLockEnabled = null,
         float? volume = null,
-        bool? isMuted = null)
+        bool? isMuted = null,
+        VoiceCommPlatform? platform = null,
+        string? speakerId = null,
+        string? displayName = null)
     {
-        if (!_trackContexts.TryGetValue(trackKey, out CommAudioTrackContext? ctx))
+        if (_trackContexts.TryGetValue(trackKey, out CommAudioTrackContext? ctx))
+        {
+            if (vadEnabled.HasValue) ctx.VadEnabled = vadEnabled.Value;
+            if (gtcrnEnabled.HasValue) ctx.GtcrnEnabled = gtcrnEnabled.Value;
+            if (voxLockEnabled.HasValue) ctx.VoxLockEnabled = voxLockEnabled.Value;
+            if (volume.HasValue) ctx.Volume = volume.Value;
+            if (isMuted.HasValue) ctx.IsMuted = isMuted.Value;
+
+            if (ctx.Platform.HasValue)
+            {
+                SaveSpeakerPrefs(
+                    ctx.Platform.Value,
+                    ctx.SpeakerId,
+                    ctx.DisplayName,
+                    ctx.VadEnabled,
+                    ctx.GtcrnEnabled,
+                    ctx.VoxLockEnabled,
+                    ctx.Volume,
+                    ctx.IsMuted);
+            }
+            return;
+        }
+
+        if (platform.HasValue)
+        {
+            string? key = BuildSpeakerPrefsKey(platform.Value, speakerId, displayName);
+            if (!string.IsNullOrEmpty(key))
+            {
+                if (_speakerPrefs.Count >= MaxCachedSpeakerPrefs && !_speakerPrefs.ContainsKey(key))
+                {
+                    _speakerPrefs.Clear();
+                }
+
+                SpeakerUserPrefs prefs = _speakerPrefs.GetOrAdd(key, _ => new SpeakerUserPrefs());
+                lock (prefs)
+                {
+                    if (vadEnabled.HasValue) prefs.VadEnabled = vadEnabled.Value;
+                    if (gtcrnEnabled.HasValue) prefs.GtcrnEnabled = gtcrnEnabled.Value;
+                    if (voxLockEnabled.HasValue) prefs.VoxLockEnabled = voxLockEnabled.Value;
+                    if (volume.HasValue) prefs.Volume = Math.Clamp(volume.Value, 0f, 2f);
+                    if (isMuted.HasValue) prefs.IsMuted = isMuted.Value;
+                }
+            }
+        }
+    }
+
+    private static string? BuildSpeakerPrefsKey(VoiceCommPlatform platform, string? speakerId, string? displayName)
+    {
+        if (SpeakerVoiceprintStore.IsUsableSpeakerId(speakerId))
+        {
+            return $"{platform.ToProtocolKey()}:id:{speakerId!.Trim().ToLowerInvariant()}";
+        }
+        if (!string.IsNullOrWhiteSpace(displayName))
+        {
+            string trimmed = displayName.Trim();
+            if (!trimmed.StartsWith("发言人 ", StringComparison.Ordinal) &&
+                !trimmed.Equals("Speaker", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{platform.ToProtocolKey()}:name:{trimmed.ToLowerInvariant()}";
+            }
+        }
+        return null;
+    }
+
+    private SpeakerUserPrefs? TryGetSpeakerPrefs(VoiceCommPlatform platform, string? speakerId, string? displayName)
+    {
+        string? primaryKey = BuildSpeakerPrefsKey(platform, speakerId, null);
+        if (!string.IsNullOrEmpty(primaryKey) && _speakerPrefs.TryGetValue(primaryKey, out SpeakerUserPrefs? prefs))
+        {
+            return prefs;
+        }
+
+        string? fallbackKey = BuildSpeakerPrefsKey(platform, null, displayName);
+        if (!string.IsNullOrEmpty(fallbackKey) && _speakerPrefs.TryGetValue(fallbackKey, out SpeakerUserPrefs? namePrefs))
+        {
+            return namePrefs;
+        }
+
+        return null;
+    }
+
+    private void SaveSpeakerPrefs(
+        VoiceCommPlatform platform,
+        string? speakerId,
+        string? displayName,
+        bool vadEnabled,
+        bool gtcrnEnabled,
+        bool voxLockEnabled,
+        float volume,
+        bool isMuted)
+    {
+        string? key = BuildSpeakerPrefsKey(platform, speakerId, displayName);
+        if (string.IsNullOrEmpty(key))
         {
             return;
         }
 
-        if (vadEnabled.HasValue) ctx.VadEnabled = vadEnabled.Value;
-        if (gtcrnEnabled.HasValue) ctx.GtcrnEnabled = gtcrnEnabled.Value;
-        if (voxLockEnabled.HasValue) ctx.VoxLockEnabled = voxLockEnabled.Value;
-        if (volume.HasValue) ctx.Volume = volume.Value;
-        if (isMuted.HasValue) ctx.IsMuted = isMuted.Value;
+        if (_speakerPrefs.Count >= MaxCachedSpeakerPrefs && !_speakerPrefs.ContainsKey(key))
+        {
+            _speakerPrefs.Clear();
+        }
+
+        SpeakerUserPrefs prefs = _speakerPrefs.GetOrAdd(key, _ => new SpeakerUserPrefs());
+        lock (prefs)
+        {
+            prefs.VadEnabled = vadEnabled;
+            prefs.GtcrnEnabled = gtcrnEnabled;
+            prefs.VoxLockEnabled = voxLockEnabled;
+            prefs.Volume = Math.Clamp(volume, 0f, 2f);
+            prefs.IsMuted = isMuted;
+        }
+    }
+
+    private void ApplySavedSpeakerPrefsIfPresent(CommAudioTrackContext ctx)
+    {
+        if (!ctx.Platform.HasValue)
+        {
+            return;
+        }
+
+        SpeakerUserPrefs? prefs = TryGetSpeakerPrefs(ctx.Platform.Value, ctx.SpeakerId, ctx.DisplayName);
+        if (prefs is null)
+        {
+            return;
+        }
+
+        bool vad, gtcrn, vox, muted;
+        float vol;
+        lock (prefs)
+        {
+            vad = prefs.VadEnabled;
+            gtcrn = prefs.GtcrnEnabled;
+            vox = prefs.VoxLockEnabled;
+            vol = prefs.Volume;
+            muted = prefs.IsMuted;
+        }
+
+        ctx.VadEnabled = vad;
+        ctx.GtcrnEnabled = gtcrn;
+        ctx.VoxLockEnabled = vox;
+        ctx.Volume = vol;
+        ctx.IsMuted = muted;
     }
 
     public Task<bool> EnrollSpeakerVoiceprintAsync(string trackKey)
@@ -410,30 +566,65 @@ public sealed class VoiceCommService : IDisposable
         }
     }
 
-    public void ToggleSpeakerVoiceprintPlayback(string trackKey, string speakerDisplayName)
+    public void ToggleSpeakerVoiceprintPlayback(
+        string trackKey,
+        string speakerDisplayName,
+        VoiceCommPlatform? platform = null,
+        string? speakerId = null)
     {
         if (_disposed)
         {
             return;
         }
 
+        bool shouldStopOnly;
         lock (_playbackLock)
         {
-            if (_samplePlayer.IsPlaying && string.Equals(_playingVoiceprintTrackKey, trackKey, StringComparison.Ordinal))
+            shouldStopOnly = _samplePlayer.IsPlaying &&
+                             string.Equals(_playingVoiceprintTrackKey, trackKey, StringComparison.Ordinal);
+        }
+
+        if (shouldStopOnly)
+        {
+            lock (_playbackLock)
             {
                 _samplePlayer.StopPlayback();
                 _playingVoiceprintTrackKey = null;
-                StateChanged?.Invoke(this, EventArgs.Empty);
-                return;
             }
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return;
+        }
 
-            string wavPath = SpeakerVoiceprintStore.GetVoiceprintFilePath(speakerDisplayName);
-            if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath))
+        VoiceCommPlatform? effPlatform = platform;
+        string? effSpeakerId = speakerId;
+        string effDisplayName = speakerDisplayName;
+        if (_trackContexts.TryGetValue(trackKey, out CommAudioTrackContext? ctx))
+        {
+            effPlatform ??= ctx.Platform;
+            if (SpeakerVoiceprintStore.IsUsableSpeakerId(ctx.SpeakerId) || !SpeakerVoiceprintStore.IsUsableSpeakerId(effSpeakerId))
+            {
+                effSpeakerId = ctx.SpeakerId;
+            }
+            if (!string.IsNullOrWhiteSpace(ctx.DisplayName))
+            {
+                effDisplayName = ctx.DisplayName;
+            }
+        }
+
+        string wavPath = SpeakerVoiceprintStore.ResolveExistingVoiceprintPath(effPlatform, effSpeakerId, effDisplayName);
+        if (string.IsNullOrEmpty(wavPath) || !File.Exists(wavPath))
+        {
+            return;
+        }
+
+        string? renderDeviceId = GetPreferredOutputDevice()?.DeviceId;
+        lock (_playbackLock)
+        {
+            if (_disposed)
             {
                 return;
             }
 
-            string? renderDeviceId = GetPreferredOutputDevice()?.DeviceId;
             try
             {
                 _playingVoiceprintTrackKey = trackKey;
@@ -448,7 +639,11 @@ public sealed class VoiceCommService : IDisposable
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public void DeleteSpeakerVoiceprint(string trackKey, string speakerDisplayName)
+    public void DeleteSpeakerVoiceprint(
+        string trackKey,
+        string speakerDisplayName,
+        VoiceCommPlatform? platform = null,
+        string? speakerId = null)
     {
         if (_disposed)
         {
@@ -464,34 +659,84 @@ public sealed class VoiceCommService : IDisposable
             }
         }
 
-        SpeakerVoiceprintStore.DeleteVoiceprint(speakerDisplayName);
-
+        VoiceCommPlatform? effPlatform = platform;
+        string? effSpeakerId = speakerId;
+        string effDisplayName = speakerDisplayName;
         if (_trackContexts.TryGetValue(trackKey, out CommAudioTrackContext? ctx))
+        {
+            effPlatform ??= ctx.Platform;
+            if (SpeakerVoiceprintStore.IsUsableSpeakerId(ctx.SpeakerId) || !SpeakerVoiceprintStore.IsUsableSpeakerId(effSpeakerId))
+            {
+                effSpeakerId = ctx.SpeakerId;
+            }
+            if (!string.IsNullOrWhiteSpace(ctx.DisplayName))
+            {
+                effDisplayName = ctx.DisplayName;
+            }
+        }
+
+        SpeakerVoiceprintStore.DeleteVoiceprint(effPlatform, effSpeakerId, effDisplayName);
+
+        // Clear persisted VoxLockEnabled preference so reconnecting speakers don't re-enable VoxLock without a voiceprint.
+        if (effPlatform.HasValue)
+        {
+            ClearSpeakerVoxLockPref(effPlatform.Value, effSpeakerId, effDisplayName);
+        }
+
+        if (ctx is not null)
         {
             ctx.ClearVoiceprint();
         }
 
-        if (!string.IsNullOrWhiteSpace(speakerDisplayName))
+        bool hasRealId = effPlatform.HasValue && SpeakerVoiceprintStore.IsUsableSpeakerId(effSpeakerId);
+        foreach (CommAudioTrackContext other in _trackContexts.Values)
         {
-            foreach (CommAudioTrackContext other in _trackContexts.Values)
+            if (string.Equals(other.TrackKey, trackKey, StringComparison.Ordinal))
             {
-                if (!string.Equals(other.TrackKey, trackKey, StringComparison.Ordinal) &&
-                    string.Equals(other.DisplayName, speakerDisplayName.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    other.ClearVoiceprint();
-                }
+                continue;
+            }
+
+            bool sameSpeaker = hasRealId
+                ? (other.Platform == effPlatform &&
+                   string.Equals(other.SpeakerId, effSpeakerId?.Trim(), StringComparison.OrdinalIgnoreCase))
+                : (!string.IsNullOrWhiteSpace(effDisplayName) &&
+                   string.Equals(other.DisplayName, effDisplayName.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            if (sameSpeaker)
+            {
+                other.ClearVoiceprint();
             }
         }
 
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private bool IsTrackPlayingVoiceprint(string trackKey)
+    private void ClearSpeakerVoxLockPref(VoiceCommPlatform platform, string? speakerId, string? displayName)
+    {
+        string? primaryKey = BuildSpeakerPrefsKey(platform, speakerId, null);
+        if (!string.IsNullOrEmpty(primaryKey) && _speakerPrefs.TryGetValue(primaryKey, out SpeakerUserPrefs? p1))
+        {
+            lock (p1)
+            {
+                p1.VoxLockEnabled = false;
+            }
+        }
+
+        string? nameKey = BuildSpeakerPrefsKey(platform, null, displayName);
+        if (!string.IsNullOrEmpty(nameKey) && _speakerPrefs.TryGetValue(nameKey, out SpeakerUserPrefs? p2))
+        {
+            lock (p2)
+            {
+                p2.VoxLockEnabled = false;
+            }
+        }
+    }
+
+    private string? GetPlayingVoiceprintTrackKey()
     {
         lock (_playbackLock)
         {
-            return _samplePlayer.IsPlaying &&
-                   string.Equals(_playingVoiceprintTrackKey, trackKey, StringComparison.Ordinal);
+            return _samplePlayer.IsPlaying ? _playingVoiceprintTrackKey : null;
         }
     }
 
@@ -514,8 +759,14 @@ public sealed class VoiceCommService : IDisposable
     public IReadOnlyList<AudioDeviceInfo> GetCommOutputDevices() =>
         _mixerEngine.GetPhysicalPreferredRenderDevices();
 
+    public IReadOnlyList<AudioDeviceInfo> GetCommOutputDevices(IReadOnlyList<AudioDeviceInfo> preloadedRenderDevices) =>
+        CommAudioMixerEngine.SortPhysicalPreferredDevices(preloadedRenderDevices);
+
     public AudioDeviceInfo? GetPreferredOutputDevice() =>
         _mixerEngine.ResolvePreferredPlaybackDeviceInfo(_mainController.Settings.SelectedCommOutputDeviceId);
+
+    public AudioDeviceInfo? GetPreferredOutputDevice(IReadOnlyList<AudioDeviceInfo> orderedDevices) =>
+        CommAudioMixerEngine.ResolvePreferredPlaybackDeviceInfo(_mainController.Settings.SelectedCommOutputDeviceId, orderedDevices);
 
     public void SetCommOutputDevice(string? deviceId)
     {
@@ -529,24 +780,45 @@ public sealed class VoiceCommService : IDisposable
 
     private void OnInstallerScriptServed(object? sender, EventArgs e)
     {
-        MarkUserscriptInstalledPersisted();
+        // Do NOT permanently persist CommUserscriptInstalled on HTTP download alone (user may click Cancel
+        // in Tampermonkey's install prompt). Trigger a UI/disk refresh instead; persistence happens when
+        // BrowserDiscoveryService verifies disk storage or the userscript connects over WebSocket.
+        if (!_disposed)
+        {
+            UserscriptStatusChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void OnWsClientHello(object? sender, (Guid SessionId, VoiceCommPlatform Platform, string TabTitle) info)
     {
         MarkUserscriptInstalledPersisted();
-        _sessions[info.SessionId] = new SessionRuntime
-        {
-            SessionId = info.SessionId,
-            Platform = info.Platform,
-            TabTitle = info.TabTitle
-        };
+        _sessions.AddOrUpdate(
+            info.SessionId,
+            _ => new SessionRuntime
+            {
+                SessionId = info.SessionId,
+                Platform = info.Platform,
+                TabTitle = info.TabTitle
+            },
+            (_, existing) =>
+            {
+                existing.Platform = info.Platform;
+                if (!string.IsNullOrWhiteSpace(info.TabTitle))
+                {
+                    existing.TabTitle = info.TabTitle;
+                }
+                return existing;
+            });
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnWsClientDisconnected(object? sender, Guid sessionId)
     {
-        _sessions.TryRemove(sessionId, out _);
+        if (_sessions.TryRemove(sessionId, out SessionRuntime? removedSession))
+        {
+            RemoveSessionTracks(removedSession);
+        }
+        // Always perform a fallback sweep by sessionId so no orphaned tracks remain.
         RemoveSessionTracks(sessionId);
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -554,6 +826,14 @@ public sealed class VoiceCommService : IDisposable
     private void OnWsStateReceived(object? sender, CommStateMessage msg)
     {
         MarkUserscriptInstalledPersisted();
+
+        IReadOnlyList<CommTrackDto> boundedTracks = msg.Tracks.Count > MaxTracksPerSession
+            ? msg.Tracks.Take(MaxTracksPerSession).ToList()
+            : msg.Tracks;
+
+        var activeSlots = msg.InVoiceChannel
+            ? boundedTracks.Select(t => t.TrackSlot).ToHashSet()
+            : [];
 
         SessionRuntime session = _sessions.AddOrUpdate(
             msg.SessionId,
@@ -566,9 +846,9 @@ public sealed class VoiceCommService : IDisposable
                 InVoiceChannel = msg.InVoiceChannel,
                 ChannelName = msg.ChannelName,
                 SelfName = msg.SelfName,
-                Tracks = msg.Tracks.ToList(),
-                Participants = msg.Participants.ToList(),
-                ActiveTrackSlots = msg.InVoiceChannel ? msg.Tracks.Select(t => t.TrackSlot).ToHashSet() : []
+                Tracks = boundedTracks,
+                Participants = msg.Participants,
+                ActiveTrackSlots = activeSlots
             },
             (_, existing) =>
             {
@@ -581,122 +861,247 @@ public sealed class VoiceCommService : IDisposable
                 existing.InVoiceChannel = msg.InVoiceChannel;
                 existing.ChannelName = msg.ChannelName;
                 existing.SelfName = msg.SelfName;
-                existing.Tracks = msg.Tracks.ToList();
-                existing.Participants = msg.Participants.ToList();
-                existing.ActiveTrackSlots = msg.InVoiceChannel ? msg.Tracks.Select(t => t.TrackSlot).ToHashSet() : [];
+                existing.Tracks = boundedTracks;
+                existing.Participants = msg.Participants;
+                existing.ActiveTrackSlots = activeSlots;
                 return existing;
             });
 
         if (!session.InVoiceChannel)
         {
-            RemoveSessionTracks(msg.SessionId);
+            RemoveSessionTracks(session);
         }
         else
         {
-            var activeSlots = new HashSet<ushort>();
-            foreach (CommTrackDto t in msg.Tracks)
+            foreach (CommTrackDto t in boundedTracks)
             {
-                activeSlots.Add(t.TrackSlot);
-                string key = BuildTrackKey(msg.SessionId, t.TrackSlot);
-                CommAudioTrackContext ctx = GetOrCreateTrackContext(
-                    key,
-                    msg.SessionId,
-                    t.TrackSlot,
-                    t.SpeakerId,
-                    t.DisplayName,
-                    t.AvatarUrl);
-
-                ctx.SpeakerId = t.SpeakerId;
-                ctx.UpdateSpeakerName(t.DisplayName);
-                ctx.AvatarUrl = t.AvatarUrl;
-            }
-
-            // Clean up tracks whose WebRTC receiver ended
-            foreach (string key in _trackContexts.Keys.ToList())
-            {
-                if (_trackContexts.TryGetValue(key, out CommAudioTrackContext? ctx) &&
-                    ctx.SessionId == msg.SessionId &&
-                    !activeSlots.Contains(ctx.TrackSlot))
+                bool existed = session.TracksBySlot.TryGetValue(t.TrackSlot, out CommAudioTrackContext? ctx);
+                if (!existed || ctx is null)
                 {
-                    if (_trackContexts.TryRemove(key, out CommAudioTrackContext? removed))
+                    ctx = GetOrCreateTrackContext(
+                        session,
+                        BuildTrackKey(msg.SessionId, t.TrackSlot),
+                        t.TrackSlot,
+                        t.SpeakerId,
+                        t.DisplayName,
+                        t.AvatarUrl);
+                }
+
+                if (ctx is not null)
+                {
+                    string prevId = ctx.SpeakerId;
+                    string prevName = ctx.DisplayName;
+                    ctx.UpdateSpeakerIdentity(t.SpeakerId, t.DisplayName);
+                    ctx.AvatarUrl = t.AvatarUrl;
+
+                    if (!existed ||
+                        !string.Equals(prevId, ctx.SpeakerId, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(prevName, ctx.DisplayName, StringComparison.OrdinalIgnoreCase))
                     {
-                        _mixerEngine.RemoveTrack(key, disposeTrack: false);
-                        removed.Dispose();
+                        ApplySavedSpeakerPrefsIfPresent(ctx);
                     }
                 }
             }
+
+            // Clean up tracks whose WebRTC receiver ended
+            List<CommAudioTrackContext>? toDispose = null;
+            foreach (KeyValuePair<ushort, CommAudioTrackContext> kv in session.TracksBySlot)
+            {
+                if (!activeSlots.Contains(kv.Key) && session.TracksBySlot.TryRemove(kv.Key, out CommAudioTrackContext? removed))
+                {
+                    _trackContexts.TryRemove(removed.TrackKey, out _);
+                    _mixerEngine.RemoveTrack(removed.TrackKey, disposeTrack: false);
+                    removed.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                    toDispose ??= [];
+                    toDispose.Add(removed);
+                }
+            }
+
+            DisposeTracksAsync(toDispose);
         }
 
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnWsAudioFrameReceived(object? sender, CommAudioPacket packet)
+    private void OnWsAudioFrameSpanReceived(
+        Guid sessionId,
+        VoiceCommPlatform platform,
+        ushort trackSlot,
+        int sampleRate,
+        ReadOnlySpan<float> samples)
     {
-        if (!_sessions.TryGetValue(packet.SessionId, out SessionRuntime? session))
+        if (_disposed || !_sessions.TryGetValue(sessionId, out SessionRuntime? session))
         {
             return;
         }
 
-        if (session.HasReceivedState && (!session.InVoiceChannel || !session.ActiveTrackSlots.Contains(packet.TrackSlot)))
+        // Security & resource guard: reject binary audio before a valid voice-channel state message
+        // or for unannounced track slots.
+        if (!session.HasReceivedState || !session.InVoiceChannel || !session.ActiveTrackSlots.Contains(trackSlot))
         {
             return;
         }
 
-        string key = BuildTrackKey(packet.SessionId, packet.TrackSlot);
-        if (!_trackContexts.TryGetValue(key, out CommAudioTrackContext? ctx))
+        if (!session.TracksBySlot.TryGetValue(trackSlot, out CommAudioTrackContext? ctx))
         {
+            if (session.TracksBySlot.Count >= MaxTracksPerSession)
+            {
+                return;
+            }
+
+            string key = BuildTrackKey(sessionId, trackSlot);
             ctx = GetOrCreateTrackContext(
+                session,
                 key,
-                packet.SessionId,
-                packet.TrackSlot,
-                $"track:{packet.TrackSlot}",
-                $"发言人 {packet.TrackSlot}",
+                trackSlot,
+                $"track:{trackSlot}",
+                $"发言人 {trackSlot}",
                 string.Empty);
         }
 
-        ctx.PushIncomingAudio(packet.SampleRate, packet.Samples);
+        ctx?.PushIncomingAudio(sampleRate, samples);
     }
 
-    private CommAudioTrackContext GetOrCreateTrackContext(
+    private CommAudioTrackContext? GetOrCreateTrackContext(
+        SessionRuntime session,
         string trackKey,
-        Guid sessionId,
         ushort trackSlot,
         string speakerId,
         string displayName,
         string avatarUrl)
     {
-        return _trackContexts.GetOrAdd(trackKey, _ =>
+        if (_disposed)
         {
-            var created = new CommAudioTrackContext(
-                trackKey,
-                sessionId,
-                trackSlot,
-                speakerId,
-                displayName,
-                avatarUrl,
-                _mixerEngine.ActiveSampleRate,
-                AppContext.BaseDirectory,
-                () => _mainController.Settings.ComputeBackend,
-                () => _mainController.Settings.VoxLockVariant);
-            created.VoiceprintStateChanged += (_, _) => StateChanged?.Invoke(this, EventArgs.Empty);
-            _mixerEngine.RegisterOrUpdateTrack(created);
-            return created;
-        });
+            return null;
+        }
+
+        CommAudioTrackContext? ctx;
+        bool createdNew = false;
+        lock (_trackCreateLock)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            if (!_trackContexts.TryGetValue(trackKey, out ctx))
+            {
+                var created = new CommAudioTrackContext(
+                    trackKey,
+                    session.SessionId,
+                    trackSlot,
+                    speakerId,
+                    displayName,
+                    avatarUrl,
+                    _mixerEngine.ActiveSampleRate,
+                    AppContext.BaseDirectory,
+                    () => _mainController.Settings.ComputeBackend,
+                    () => _mainController.Settings.VoxLockVariant,
+                    platform: session.Platform);
+                created.VoiceprintStateChanged += OnTrackVoiceprintStateChanged;
+                try
+                {
+                    _mixerEngine.RegisterOrUpdateTrack(created, startOutputAsync: true);
+                }
+                catch
+                {
+                    created.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                    created.Dispose();
+                    throw;
+                }
+
+                _trackContexts[trackKey] = created;
+                ctx = created;
+                createdNew = true;
+            }
+        }
+
+        if (createdNew && ctx is not null)
+        {
+            ApplySavedSpeakerPrefsIfPresent(ctx);
+        }
+
+        if (ctx is not null)
+        {
+            session.TracksBySlot[trackSlot] = ctx;
+        }
+        return ctx;
+    }
+
+    private void OnTrackVoiceprintStateChanged(object? sender, EventArgs e)
+    {
+        if (!_disposed)
+        {
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void RemoveSessionTracks(SessionRuntime session)
+    {
+        if (session.TracksBySlot.IsEmpty)
+        {
+            return;
+        }
+
+        List<CommAudioTrackContext>? toDispose = null;
+        foreach (ushort slot in session.TracksBySlot.Keys)
+        {
+            if (session.TracksBySlot.TryRemove(slot, out CommAudioTrackContext? removed))
+            {
+                _trackContexts.TryRemove(removed.TrackKey, out _);
+                _mixerEngine.RemoveTrack(removed.TrackKey, disposeTrack: false);
+                removed.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                toDispose ??= [];
+                toDispose.Add(removed);
+            }
+        }
+
+        DisposeTracksAsync(toDispose);
     }
 
     private void RemoveSessionTracks(Guid sessionId)
     {
-        foreach (string key in _trackContexts.Keys.ToList())
+        List<CommAudioTrackContext>? toDispose = null;
+        foreach (KeyValuePair<string, CommAudioTrackContext> kv in _trackContexts)
         {
-            if (_trackContexts.TryGetValue(key, out CommAudioTrackContext? ctx) && ctx.SessionId == sessionId)
+            if (kv.Value.SessionId == sessionId && _trackContexts.TryRemove(kv.Key, out CommAudioTrackContext? removed))
             {
-                if (_trackContexts.TryRemove(key, out CommAudioTrackContext? removed))
-                {
-                    _mixerEngine.RemoveTrack(key, disposeTrack: false);
-                    removed.Dispose();
-                }
+                _mixerEngine.RemoveTrack(kv.Key, disposeTrack: false);
+                removed.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                toDispose ??= [];
+                toDispose.Add(removed);
             }
         }
+
+        DisposeTracksAsync(toDispose);
+    }
+
+    private void DisposeTracksAsync(List<CommAudioTrackContext>? tracks)
+    {
+        if (tracks is null || tracks.Count == 0)
+        {
+            return;
+        }
+
+        int id = Interlocked.Increment(ref _disposeTaskSeq);
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Register BEFORE scheduling Task.Run so fast completions can never race ahead of insertion.
+        _pendingDisposeTasks[id] = tcs.Task;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                foreach (CommAudioTrackContext track in tracks)
+                {
+                    try { track.Dispose(); } catch { }
+                }
+            }
+            finally
+            {
+                _pendingDisposeTasks.TryRemove(id, out _);
+                tcs.TrySetResult();
+            }
+        });
     }
 
     private static string BuildTrackKey(Guid sessionId, ushort trackSlot) =>
@@ -704,6 +1109,11 @@ public sealed class VoiceCommService : IDisposable
 
     private void MarkUserscriptInstalledPersisted()
     {
+        if (_mainController.Settings.CommUserscriptInstalled)
+        {
+            return;
+        }
+
         bool changed = false;
         lock (_settingsLock)
         {
@@ -755,19 +1165,33 @@ public sealed class VoiceCommService : IDisposable
         _wsServer.ClientHelloReceived -= OnWsClientHello;
         _wsServer.ClientDisconnected -= OnWsClientDisconnected;
         _wsServer.StateReceived -= OnWsStateReceived;
-        _wsServer.AudioFrameReceived -= OnWsAudioFrameReceived;
+        _wsServer.AudioFrameSpanReceived -= OnWsAudioFrameSpanReceived;
         _samplePlayer.PlaybackStopped -= OnSamplePlaybackStopped;
 
-        _samplePlayer.Dispose();
+        lock (_playbackLock)
+        {
+            _playingVoiceprintTrackKey = null;
+            _samplePlayer.Dispose();
+        }
         _wsServer.Dispose();
         _installerServer.Dispose();
         _mixerEngine.Dispose();
 
-        foreach (CommAudioTrackContext ctx in _trackContexts.Values)
+        lock (_trackCreateLock)
         {
-            ctx.Dispose();
+            foreach (CommAudioTrackContext ctx in _trackContexts.Values)
+            {
+                ctx.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                try { ctx.Dispose(); } catch { }
+            }
+            _trackContexts.Clear();
         }
-        _trackContexts.Clear();
         _sessions.Clear();
+
+        Task[] pending = [.. _pendingDisposeTasks.Values];
+        if (pending.Length > 0)
+        {
+            try { Task.WaitAll(pending, 1500); } catch { }
+        }
     }
 }

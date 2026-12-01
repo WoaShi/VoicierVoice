@@ -15,7 +15,17 @@ public partial class VoiceCommView : UserControl
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+        Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_subscribedViewModel is null && DataContext is VoiceCommViewModel vm)
+        {
+            _subscribedViewModel = vm;
+            _subscribedViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        }
     }
 
     private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -52,7 +62,7 @@ public partial class VoiceCommView : UserControl
 
     private void PlaySubPageEntranceAnimation()
     {
-        if (VoiceCommRootHost is null)
+        if (VoiceCommRootHost is null || !IsVisible)
         {
             return;
         }

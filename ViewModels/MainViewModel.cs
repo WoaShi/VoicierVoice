@@ -106,14 +106,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly VoiceLockController _controller;
     private readonly Dispatcher _dispatcher;
     private readonly Action _applyLatestTelemetryUiAction;
+    private readonly Action _applyLatestRecordingProgressAction;
 
     private bool _isHydrating;
     private bool _updatingPipelineFlagFromTelemetry;
     private bool _updatingBackendFlags;
+    private bool _isStoppingRecording;
+    private CancellationTokenSource? _voiceprintRecordCts;
+    private int _busyCount;
+    private readonly object _samplePlaybackLock = new();
+    private int _samplePlaybackSeq;
     private bool _disposed;
 
     private TelemetrySnapshot? _latestSnapshot;
     private int _uiTelemetryQueued;
+    private VoiceprintRecordingProgress? _latestRecordingProgress;
+    private int _recordingProgressQueued;
+    private long _lastRecordingUiTick;
     private PipelineRunState _lastTrayRunState = PipelineRunState.Stopped;
     private bool _lastTraySleeping;
     private string? _latestActiveCoreRawDescription;
@@ -155,6 +164,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isPipelineRunning;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSelectVoxLockVariant))]
+    [NotifyPropertyChangedFor(nameof(CanSwitchComputeControls))]
+    [NotifyPropertyChangedFor(nameof(CanToggleLowLatency))]
+    [NotifyCanExecuteChangedFor(nameof(RebuildCacheCommand))]
+    [NotifyCanExecuteChangedFor(nameof(PlaySampleCommand))]
     private bool _isBusy;
 
     [ObservableProperty]
@@ -301,6 +315,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
         _applyLatestTelemetryUiAction = ApplyPendingUiTelemetry;
+        _applyLatestRecordingProgressAction = ApplyPendingRecordingProgress;
 
         _controller.TelemetryUpdated += OnControllerTelemetryUpdated;
         _controller.PipelineFaulted += OnControllerPipelineFaulted;
@@ -329,8 +344,31 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public IReadOnlyList<VoxLockModelVariant> VoxLockVariants { get; } = BuildSupportedVariants();
 
     public bool IsVoxLockVariantLockedByGpu => IsCudaBackendSelected;
-    public bool CanSelectVoxLockVariant => VoxLockEnabled && !IsCudaBackendSelected;
+    public bool CanSelectVoxLockVariant => VoxLockEnabled && !IsCudaBackendSelected && !IsBusy;
+    public bool CanSwitchComputeControls => !IsBusy;
+    public bool CanToggleLowLatency => VoxLockEnabled && !IsBusy;
     public string? VoxLockVariantLockTooltip => IsCudaBackendSelected ? AppStrings.Current.VoxLockGpuLockedTooltip : null;
+
+    private void BeginBusy()
+    {
+        _busyCount++;
+        if (_busyCount == 1)
+        {
+            IsBusy = true;
+        }
+    }
+
+    private void EndBusy()
+    {
+        if (_busyCount > 0)
+        {
+            _busyCount--;
+        }
+        if (_busyCount == 0)
+        {
+            IsBusy = false;
+        }
+    }
 
     private static IReadOnlyList<VoxLockModelVariant> BuildSupportedVariants()
     {
@@ -403,10 +441,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IsBusy = true;
+        BeginBusy();
         try
         {
+            Task browsersTask = VoiceComm.RefreshBrowsersAsync();
             await _controller.InitializeAsync();
+            await browsersTask;
             RefreshBackendBanner();
             RefreshVoiceprintStatus();
 
@@ -436,7 +476,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
     }
 
@@ -451,6 +491,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _lastRecordedTab = value;
         OnPropertyChanged(nameof(ActiveTabTitle));
         OnPropertyChanged(nameof(IsVoiceCommSectionActive));
+
+        bool isVoiceCommTarget = IsVoiceCommSectionActive;
+        // Update VoiceComm visibility flags before navigation without double-syncing;
+        // OnNavigatedToOverview / OnNavigatedToPlatform will perform the single authoritative sync & timer update.
+        VoiceComm?.SetSectionAndWindowActive(
+            isVoiceCommTarget,
+            _isWindowActiveForTelemetry,
+            suppressImmediateSync: isVoiceCommTarget);
 
         if (value == NavigationTab.VoiceComm)
         {
@@ -467,6 +515,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         else if (value == NavigationTab.VoiceCommDiscord)
         {
             VoiceComm?.OnNavigatedToPlatform(VoiceCommPlatform.Discord);
+        }
+        else if (value == NavigationTab.Pipeline && _isWindowActiveForTelemetry)
+        {
+            TelemetrySnapshot? snapshot = Volatile.Read(ref _latestSnapshot);
+            if (snapshot is not null)
+            {
+                Interlocked.Exchange(ref _lastUiTelemetryTick, Stopwatch.GetTimestamp());
+                ApplyTelemetrySnapshot(snapshot);
+            }
         }
     }
 
@@ -546,6 +603,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnVoxLockEnabledChanged(bool value)
     {
         OnPropertyChanged(nameof(CanSelectVoxLockVariant));
+        OnPropertyChanged(nameof(CanToggleLowLatency));
 
         if (_isHydrating)
         {
@@ -695,8 +753,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (value)
         {
-            CpuTopologyInfo topology = _controller.CpuTopology;
-            ApplyMaskSelectionToCoreItems(topology.RecommendedCoreMask, topology.RecommendedProcessorGroup);
+            ApplyAutoAffinityCoreHighlights();
             _controller.UpdateCpuAffinity(true, _controller.Settings.SelectedCoreMask, _controller.Settings.SelectedProcessorGroup);
         }
         else
@@ -978,7 +1035,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ?? renders.FirstOrDefault(d => d.IsDefault)
                 ?? renders.FirstOrDefault();
 
-            VoiceComm?.RefreshOutputDevices();
+            VoiceComm?.RefreshOutputDevices(renders);
         }
         finally
         {
@@ -986,18 +1043,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task RecordVoiceprintAsync()
     {
         if (IsRecording)
         {
-            _controller.StopVoiceprintRecording();
-            _recordingMessageKind = RecordingMessageKind.Stopping;
-            RecordingStatusText = AppStrings.Current.RecordingStoppingStatus;
+            if (!_isStoppingRecording)
+            {
+                _isStoppingRecording = true;
+                try { _voiceprintRecordCts?.Cancel(); } catch { }
+                _controller.StopVoiceprintRecording();
+                _recordingMessageKind = RecordingMessageKind.Stopping;
+                RecordingStatusText = AppStrings.Current.RecordingStoppingStatus;
+            }
             return;
         }
 
+        if (IsBusy)
+        {
+            return;
+        }
+
+        var recordCts = new CancellationTokenSource();
+        _voiceprintRecordCts = recordCts;
         IsRecording = true;
+        _isStoppingRecording = false;
+        Volatile.Write(ref _latestRecordingProgress, null);
         RecordingProgress = 0;
         RecordingLevel = 0;
         _recordingMessageKind = RecordingMessageKind.Idle;
@@ -1005,7 +1076,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            VoiceprintProfileInfo profile = await _controller.RecordAndEnrollVoiceprintAsync(5.0);
+            await EnsureSelectedDevicesAppliedAsync(recordCts.Token);
+            recordCts.Token.ThrowIfCancellationRequested();
+            VoiceprintProfileInfo profile = await _controller.RecordAndEnrollVoiceprintAsync(5.0, recordCts.Token);
             RecordingProgress = 100;
             RecordingLevel = 0;
             _lastCompletedDurationSeconds = profile.SourceDurationSeconds;
@@ -1030,42 +1103,78 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            Volatile.Write(ref _latestRecordingProgress, null);
+            if (ReferenceEquals(_voiceprintRecordCts, recordCts))
+            {
+                _voiceprintRecordCts = null;
+            }
+            recordCts.Dispose();
+            _isStoppingRecording = false;
             IsRecording = false;
         }
     }
 
-    private bool CanPlaySample() => HasRawVoiceprint && !IsRecording;
+    private bool CanPlaySample() => HasRawVoiceprint && !IsRecording && !IsBusy;
 
     [RelayCommand(CanExecute = nameof(CanPlaySample))]
     private void PlaySample()
     {
+        int seq = Interlocked.Increment(ref _samplePlaybackSeq);
         if (IsPlayingSample)
         {
-            _controller.StopSamplePlayback();
             IsPlayingSample = false;
+            _ = Task.Run(() =>
+            {
+                lock (_samplePlaybackLock)
+                {
+                    if (!_disposed && Volatile.Read(ref _samplePlaybackSeq) == seq)
+                    {
+                        _controller.StopSamplePlayback();
+                    }
+                }
+            });
             return;
         }
 
-        try
+        IsPlayingSample = true;
+        _ = Task.Run(() =>
         {
-            _controller.StartSamplePlayback();
-            IsPlayingSample = true;
-        }
-        catch (Exception ex)
-        {
-            IsPlayingSample = false;
-            _lastRecordingError = ex.Message;
-            _recordingMessageKind = RecordingMessageKind.PlaybackFailed;
-            RecordingStatusText = AppStrings.Current.FormatPlaybackFailed(ex.Message);
-        }
+            lock (_samplePlaybackLock)
+            {
+                if (_disposed || Volatile.Read(ref _samplePlaybackSeq) != seq)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _controller.StartSamplePlayback();
+                }
+                catch (Exception ex)
+                {
+                    BeginInvokeOnUi(() =>
+                    {
+                        if (_disposed || Volatile.Read(ref _samplePlaybackSeq) != seq)
+                        {
+                            return;
+                        }
+
+                        IsPlayingSample = false;
+                        _lastRecordingError = ex.Message;
+                        _recordingMessageKind = RecordingMessageKind.PlaybackFailed;
+                        RecordingStatusText = AppStrings.Current.FormatPlaybackFailed(ex.Message);
+                    });
+                }
+            }
+        });
     }
 
-    private bool CanRebuildCache() => HasRawVoiceprint && !IsRecording;
+    private bool CanRebuildCache() => HasRawVoiceprint && !IsRecording && !IsBusy;
 
     [RelayCommand(CanExecute = nameof(CanRebuildCache))]
     private async Task RebuildCacheAsync()
     {
-        IsBusy = true;
+        BeginBusy();
         _recordingMessageKind = RecordingMessageKind.Rebuilding;
         RecordingStatusText = AppStrings.Current.RebuildingCacheStatus;
         try
@@ -1083,7 +1192,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
     }
 
@@ -1096,8 +1205,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             CpuTopologyInfo topology = _controller.CpuTopology;
             mask = topology.RecommendedCoreMask;
             group = topology.RecommendedProcessorGroup;
-            ApplyMaskSelectionToCoreItems(mask, group);
         }
+        ApplyMaskSelectionToCoreItems(mask, group);
 
         bool prev = _isHydrating;
         _isHydrating = true;
@@ -1127,7 +1236,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task SetPipelineRunningAsync(bool shouldRun)
     {
-        IsBusy = true;
+        BeginBusy();
         try
         {
             if (shouldRun)
@@ -1151,19 +1260,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         finally
         {
             SetPipelineRunningFlagFromTelemetry(_controller.IsPipelineRunning);
-            IsBusy = false;
+            EndBusy();
         }
     }
 
-    private async Task EnsureSelectedDevicesAppliedAsync()
+    private async Task EnsureSelectedDevicesAppliedAsync(CancellationToken cancellationToken = default)
     {
-        bool missingInput = string.IsNullOrWhiteSpace(_controller.Settings.SelectedInputDeviceId) && SelectedCaptureDevice is not null;
-        bool missingOutput = string.IsNullOrWhiteSpace(_controller.Settings.SelectedOutputDeviceId) && SelectedRenderDevice is not null;
-        if (missingInput || missingOutput)
+        string? uiInputId = SelectedCaptureDevice?.DeviceId;
+        string? uiOutputId = SelectedRenderDevice?.DeviceId;
+        bool inputMismatch = !string.IsNullOrWhiteSpace(uiInputId) &&
+                             !string.Equals(_controller.Settings.SelectedInputDeviceId, uiInputId, StringComparison.OrdinalIgnoreCase);
+        bool outputMismatch = !string.IsNullOrWhiteSpace(uiOutputId) &&
+                              !string.Equals(_controller.Settings.SelectedOutputDeviceId, uiOutputId, StringComparison.OrdinalIgnoreCase);
+        if (inputMismatch || outputMismatch)
         {
-            await _controller.SetDevicesAsync(
-                SelectedCaptureDevice?.DeviceId,
-                SelectedRenderDevice?.DeviceId);
+            await _controller.SetDevicesAsync(uiInputId, uiOutputId, cancellationToken);
         }
     }
 
@@ -1188,22 +1299,76 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         VoxLockModelVariant? variant = null,
         bool? lowLatencyMode = null)
     {
-        IsBusy = true;
+        BeginBusy();
         try
         {
             await _controller.SwitchComputeOrVariantAsync(backend, variant, lowLatencyMode);
+            if (AutoAffinityEnabled)
+            {
+                ApplyAutoAffinityCoreHighlights();
+            }
             RefreshBackendBanner();
             RefreshVoiceprintStatus();
         }
         catch (Exception ex)
         {
-            CudaFallbackNotice = AppStrings.Current.FormatSwitchFailed(ex.Message);
+            SyncComputeAndVariantFromSettings();
+            string errMsg = AppStrings.Current.FormatSwitchFailed(ex.Message);
+            CudaFallbackNotice = errMsg;
             HasCudaFallbackNotice = true;
+            StatusKind = PipelineStatusKind.Faulted;
+            _lastStatusError = errMsg;
+            StatusBadgeText = errMsg;
         }
         finally
         {
-            IsBusy = false;
+            EndBusy();
         }
+    }
+
+    private void SyncComputeAndVariantFromSettings()
+    {
+        bool prevHydrating = _isHydrating;
+        bool prevUpdating = _updatingBackendFlags;
+        _isHydrating = true;
+        _updatingBackendFlags = true;
+        try
+        {
+            AppSettings settings = _controller.Settings;
+            SelectedComputeBackend = settings.ComputeBackend;
+            IsCpuBackendSelected = settings.ComputeBackend == ComputeBackend.Cpu;
+            IsCudaBackendSelected = settings.ComputeBackend == ComputeBackend.Cuda;
+            VoxLockLowLatencyMode = settings.VoxLockLowLatencyMode;
+            SelectedVoxLockVariant = IsCudaBackendSelected && VoxLockVariants.Contains(VoxLockModelVariant.Fp16)
+                ? VoxLockModelVariant.Fp16
+                : (VoxLockVariants.Contains(settings.VoxLockVariant) ? settings.VoxLockVariant : VoxLockModelVariant.Int8);
+        }
+        finally
+        {
+            _updatingBackendFlags = prevUpdating;
+            _isHydrating = prevHydrating;
+        }
+
+        NotifyGpuVariantLockChanged();
+        if (AutoAffinityEnabled)
+        {
+            ApplyAutoAffinityCoreHighlights();
+        }
+    }
+
+    private void ApplyAutoAffinityCoreHighlights()
+    {
+        CpuTopologyInfo topology = _controller.CpuTopology;
+        ulong mask = topology.RecommendedCoreMask;
+        ushort group = topology.RecommendedProcessorGroup;
+        if (VoxLockLowLatencyMode &&
+            SelectedComputeBackend == ComputeBackend.Cpu &&
+            CpuAffinityManager.TryGetPerformanceCoresMask(topology, out ulong pMask, out ushort pGroup, out _))
+        {
+            mask = pMask;
+            group = pGroup;
+        }
+        ApplyMaskSelectionToCoreItems(mask, group);
     }
 
     private void PushStageFlagsToController()
@@ -1265,12 +1430,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         CpuTopologySummary = AppStrings.Current.FormatCpuTopologySummary(topology);
 
         CoreMatrixItems.Clear();
-        ulong activeMask = settings.AutoAffinityEnabled || settings.SelectedCoreMask == 0
-            ? topology.RecommendedCoreMask
-            : settings.SelectedCoreMask;
-        ushort activeGroup = settings.AutoAffinityEnabled || settings.SelectedCoreMask == 0
-            ? topology.RecommendedProcessorGroup
-            : settings.SelectedProcessorGroup;
+        ulong activeMask;
+        ushort activeGroup;
+        if (settings.AutoAffinityEnabled || settings.SelectedCoreMask == 0)
+        {
+            if (settings.VoxLockLowLatencyMode &&
+                settings.ComputeBackend == ComputeBackend.Cpu &&
+                CpuAffinityManager.TryGetPerformanceCoresMask(topology, out ulong pMask, out ushort pGroup, out _))
+            {
+                activeMask = pMask;
+                activeGroup = pGroup;
+            }
+            else
+            {
+                activeMask = topology.RecommendedCoreMask;
+                activeGroup = topology.RecommendedProcessorGroup;
+            }
+        }
+        else
+        {
+            activeMask = settings.SelectedCoreMask;
+            activeGroup = settings.SelectedProcessorGroup;
+        }
 
         foreach (PhysicalCoreInfo core in topology.PhysicalCores)
         {
@@ -1292,9 +1473,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private (ulong Mask, ushort Group) CollectSelectedCoreMask()
     {
-        ushort targetGroup = 0;
-        bool foundFirst = false;
-        ulong mask = 0;
+        var groupMasks = new Dictionary<ushort, (ulong Mask, int Count)>();
 
         foreach (CpuCoreItemViewModel item in CoreMatrixItems)
         {
@@ -1303,19 +1482,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            if (!foundFirst)
-            {
-                targetGroup = item.ProcessorGroup;
-                foundFirst = true;
-            }
+            groupMasks.TryGetValue(item.ProcessorGroup, out (ulong Mask, int Count) existing);
+            groupMasks[item.ProcessorGroup] = (existing.Mask | item.BitMask, existing.Count + 1);
+        }
 
-            if (item.ProcessorGroup == targetGroup)
+        if (groupMasks.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        ushort bestGroup = 0;
+        ulong bestMask = 0;
+        int bestCount = -1;
+        foreach (KeyValuePair<ushort, (ulong Mask, int Count)> kv in groupMasks)
+        {
+            if (kv.Value.Count > bestCount || (kv.Value.Count == bestCount && kv.Key < bestGroup))
             {
-                mask |= item.BitMask;
+                bestGroup = kv.Key;
+                bestMask = kv.Value.Mask;
+                bestCount = kv.Value.Count;
             }
         }
 
-        return (mask, targetGroup);
+        return (bestMask, bestGroup);
     }
 
     private void RefreshBackendBanner()
@@ -1478,6 +1667,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         bool wasActive = _isWindowActiveForTelemetry;
         _isWindowActiveForTelemetry = isActive;
+        VoiceComm?.SetSectionAndWindowActive(IsVoiceCommSectionActive, isActive);
+
+        if (!isActive && wasActive)
+        {
+            // If hiding to tray while in transient VAD Sleeping state, normalize tray badge to Running
+            // so the tray tooltip doesn't remain stuck on "Sleeping" indefinitely while hidden.
+            TelemetrySnapshot? current = Volatile.Read(ref _latestSnapshot);
+            if (current is { State: PipelineRunState.Running })
+            {
+                _lastTrayRunState = PipelineRunState.Running;
+                _lastTraySleeping = false;
+                BeginInvokeOnUi(() =>
+                {
+                    if (!_disposed && !_isWindowActiveForTelemetry && StatusKind == PipelineStatusKind.Sleeping)
+                    {
+                        StatusKind = PipelineStatusKind.Running;
+                        StatusBadgeText = AppStrings.Current.StatusRunning;
+                    }
+                });
+            }
+            return;
+        }
 
         if (isActive && !wasActive)
         {
@@ -1502,7 +1713,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             case PipelineRunState.Running:
                 SetPipelineRunningFlagFromTelemetry(true);
-                if (VadEnabled && !snapshot.VadSpeechActive)
+                if (_isWindowActiveForTelemetry && VadEnabled && !snapshot.VadSpeechActive)
                 {
                     StatusKind = PipelineStatusKind.Sleeping;
                     if (!string.Equals(StatusBadgeText, AppStrings.Current.StatusSleeping, StringComparison.Ordinal))
@@ -1519,7 +1730,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     }
                 }
 
-                if (!_isWindowActiveForTelemetry)
+                if (!_isWindowActiveForTelemetry || ActiveTab != NavigationTab.Pipeline)
                 {
                     break;
                 }
@@ -1680,6 +1891,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (!_isWindowActiveForTelemetry)
         {
+            // When minimized/hidden in tray, only dispatch UI/tray updates on coarse PipelineRunState changes
+            // (skipping rapid VAD speech/sleep toggles) for zero background UI churn.
+            if (snapshot.State == _lastTrayRunState)
+            {
+                return;
+            }
+
+            _lastTrayRunState = snapshot.State;
+            _lastTraySleeping = false;
+        }
+        else if (snapshot.State == PipelineRunState.Running && ActiveTab != NavigationTab.Pipeline)
+        {
             if (snapshot.State == _lastTrayRunState && sleeping == _lastTraySleeping)
             {
                 return;
@@ -1693,19 +1916,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastTrayRunState = snapshot.State;
             _lastTraySleeping = sleeping;
 
-            if (snapshot.State == PipelineRunState.Running && ActiveTab != NavigationTab.Pipeline)
-            {
-                long nowTick = Stopwatch.GetTimestamp();
-                long prevTick = Interlocked.Read(ref _lastUiTelemetryTick);
-                double elapsedMs = (nowTick - prevTick) * 1000.0 / Stopwatch.Frequency;
-                if (elapsedMs < 250.0)
-                {
-                    return;
-                }
-
-                Interlocked.Exchange(ref _lastUiTelemetryTick, nowTick);
-            }
-            else if (snapshot.State == PipelineRunState.Running)
+            if (snapshot.State == PipelineRunState.Running)
             {
                 Interlocked.Exchange(ref _lastUiTelemetryTick, Stopwatch.GetTimestamp());
             }
@@ -1756,22 +1967,52 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnControllerRecordingProgress(object? sender, VoiceprintRecordingProgress progress)
     {
-        BeginInvokeOnUi(() =>
+        Volatile.Write(ref _latestRecordingProgress, progress);
+
+        if (progress.IsRecording && progress.Progress < 1.0)
         {
-            if (_disposed)
+            long nowTick = Stopwatch.GetTimestamp();
+            long prevTick = Interlocked.Read(ref _lastRecordingUiTick);
+            double elapsedMs = (nowTick - prevTick) * 1000.0 / Stopwatch.Frequency;
+            if (prevTick != 0 && elapsedMs < 65.0)
             {
                 return;
             }
+            Interlocked.Exchange(ref _lastRecordingUiTick, nowTick);
+        }
 
-            RecordingProgress = Math.Clamp(progress.Progress * 100.0, 0.0, 100.0);
-            RecordingLevel = RmsToMeterPercent(progress.RmsLevel);
-            if (progress.IsRecording)
-            {
-                RecordingStatusText = AppStrings.Current.FormatRecordingProgress(
-                    progress.ElapsedSeconds,
-                    progress.TotalSeconds);
-            }
-        });
+        if (_dispatcher.CheckAccess())
+        {
+            ApplyPendingRecordingProgress();
+        }
+        else if (Interlocked.CompareExchange(ref _recordingProgressQueued, 1, 0) == 0)
+        {
+            _dispatcher.BeginInvoke(DispatcherPriority.DataBind, _applyLatestRecordingProgressAction);
+        }
+    }
+
+    private void ApplyPendingRecordingProgress()
+    {
+        Interlocked.Exchange(ref _recordingProgressQueued, 0);
+        if (_disposed || !IsRecording)
+        {
+            return;
+        }
+
+        VoiceprintRecordingProgress? progress = Volatile.Read(ref _latestRecordingProgress);
+        if (progress is null)
+        {
+            return;
+        }
+
+        RecordingProgress = Math.Clamp(progress.Progress * 100.0, 0.0, 100.0);
+        RecordingLevel = RmsToMeterPercent(progress.RmsLevel);
+        if (progress.IsRecording && !_isStoppingRecording)
+        {
+            RecordingStatusText = AppStrings.Current.FormatRecordingProgress(
+                progress.ElapsedSeconds,
+                progress.TotalSeconds);
+        }
     }
 
     private void OnControllerPlaybackStopped(object? sender, EventArgs e)
@@ -1838,6 +2079,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
+        try { _voiceprintRecordCts?.Cancel(); } catch { }
         AppStrings.Current.LanguageChanged -= OnAppLanguageChanged;
         DwmBackdropHelper.ThemeChanged -= OnDwmThemeChanged;
 

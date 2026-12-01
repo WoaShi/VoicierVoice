@@ -258,6 +258,8 @@ public sealed class AppSettings
         return false;
     }
 
+    private static readonly object SaveLock = new();
+
     public void Save(string? path = null)
     {
         string targetPath = string.IsNullOrWhiteSpace(path) ? GetDefaultSettingsPath() : path;
@@ -267,7 +269,43 @@ public sealed class AppSettings
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(this, SerializerOptions);
-        File.WriteAllText(targetPath, json);
+        lock (SaveLock)
+        {
+            string json = JsonSerializer.Serialize(this, SerializerOptions);
+            string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, targetPath, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // Ignore temp cleanup errors.
+                }
+                throw;
+            }
+        }
+    }
+
+    public bool TrySave(string? path = null)
+    {
+        try
+        {
+            Save(path);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }
