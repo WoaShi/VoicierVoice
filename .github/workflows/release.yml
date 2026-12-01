@@ -94,6 +94,7 @@ jobs:
       - name: Resolve release tag and notes
         shell: pwsh
         run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $tag = "${{ github.event.inputs.tag }}"
           if ([string]::IsNullOrWhiteSpace($tag)) {
             $tag = "${{ github.ref_name }}"
@@ -138,3 +139,40 @@ jobs:
           files: |
             artifacts/*.zip
             artifacts/SHA256SUMS.txt
+
+      - name: Sync release notes from tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $tagBody = (Get-Content -Raw -Encoding UTF8 $env:RELEASE_BODY_PATH).Trim()
+          if ([string]::IsNullOrWhiteSpace($tagBody)) {
+            return
+          }
+          $currentBase = [version](($env:RELEASE_TAG.TrimStart('v') -split '-')[0])
+          $prevTag = git ls-remote --tags --refs origin 'refs/tags/v*' |
+            ForEach-Object { ($_ -split "`t")[1] -replace '^refs/tags/', '' } |
+            Where-Object {
+              $_ -ne $env:RELEASE_TAG -and
+              $_ -match '^v(\d+)\.(\d+)\.(\d+)$' -and
+              ([version]($_.TrimStart('v')) -lt $currentBase)
+            } |
+            Sort-Object { [version]($_.TrimStart('v')) } -Descending |
+            Select-Object -First 1
+          $finalNotes = $tagBody
+          if (-not [string]::IsNullOrWhiteSpace($prevTag)) {
+            $finalNotes += "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/compare/${prevTag}...${env:RELEASE_TAG}"
+          }
+          $finalNotesPath = Join-Path $env:RUNNER_TEMP "release_notes_final.md"
+          [System.IO.File]::WriteAllText($finalNotesPath, $finalNotes, [System.Text.UTF8Encoding]::new($false))
+          $ghArgs = @("release", "edit", $env:RELEASE_TAG, "--title", "VoicierVoice $($env:RELEASE_TAG)", "--notes-file", $finalNotesPath)
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $ghArgs += "--prerelease"
+          } else {
+            $ghArgs += "--prerelease=false"
+          }
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release edit failed with exit code $LASTEXITCODE"
+          }
