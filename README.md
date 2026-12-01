@@ -15,13 +15,13 @@
 
 ## 简介
 
-**VoicierVoice** 是一款基于 **[VoxLock](https://github.com/arbazsiddiqui/voxlock)** 的 Windows 10 / 11 实时语音降噪与目标人声提取桌面应用。软件串联 Silero VAD、GTCRN 与 VoxLock 处理管线，在本地通过 5 秒参考人声样本提取目标声纹特征，在实时语音场景中保留目标人声并抑制背景噪声与旁人语音；同时提供面向网页语音平台的远端成员独立音轨降噪功能。
+**VoicierVoice** 是一款基于 **[VoxLock](https://github.com/arbazsiddiqui/voxlock)** 的 Windows 10 / 11 实时语音降噪与目标人声提取桌面应用。软件串联 Silero VAD、VoxLock 与 GTCRN 处理管线，在本地通过 5 秒参考人声样本提取目标声纹特征，在实时语音场景中保留目标人声并抑制背景噪声与旁人语音；同时提供面向网页语音平台的远端成员独立音轨降噪功能。
 
 ### 特性
 - **麦克风降噪管线**：按 16 kHz 单声道处理音频流，串联以下三个阶段：
   1. **Silero VAD**：实时语音活动检测（32 ms / 512 采样点），低于阈值时进入静音休眠并旁路下游推理。
-  2. **GTCRN**：流式语音增强模型（16 ms / 256 采样点），用于抑制稳态背景噪声。
-  3. **VoxLock**：依据本地 5 秒参考声纹提取目标人声，支持 `INT8`、`INT8 Full`、`FP16` 三种模型变体，并提供标准 32 ms 与低延迟 16 ms 分块模式（CUDA GPU 模式固定使用 `FP16`）。
+  2. **VoxLock**：依据本地 5 秒参考声纹直接从原始频谱提取目标人声，支持 `INT8`、`INT8 Full`、`FP16` 三种模型变体，并提供标准 32 ms 与低延迟 16 ms 分块模式（CUDA GPU 模式固定使用 `FP16`）。
+  3. **GTCRN**：流式语音增强模型（16 ms / 256 采样点），在声纹提取后进一步抑制残余稳态背景噪声。
 - **语音通讯降噪（VoiceComm）**：通过浏览器 Tampermonkey 桥接脚本与本地 WebSocket 独立捕获网页语音频道中远端成员的音轨，支持逐人开关 Silero VAD / GTCRN / VoxLock、调节音量与静音，以及按平台与成员 ID 本地隔离录制、试听和删除 5 秒声纹，并支持立体声及 5.1 / 7.1 多声道混音输出至物理耳机或扬声器。当前已适配 Oopz，KOOK 与 Discord 网页版处于 Beta 状态。
 - **WASAPI 音频流**：采用事件驱动（120 ms，不可用时回退至 30 ms 轮询）WASAPI Capture 与 WASAPI Render（标准模式 32 ms / 38 ms 预缓冲，低延迟模式 24 ms / 26 ms 预缓冲），内置自适应抗混叠流式重采样器（支持 44.1 / 48 / 96 / 192 kHz 输入与最高 384 kHz 输出）、平滑淡入淡出过渡，并自动识别虚拟声卡端点与处理设备异常恢复。
 - **算力后端与核心调度**：支持 CPU 单线程锁核与 NVIDIA CUDA GPU 加速（CUDA 模式将 VoxLock 卸载至 GPU，轻量的 VAD 与 GTCRN 保留在 CPU）。自动识别多档异构 CPU 拓扑（常规模式绑定计算型 E-Core 并避开 LP-E 核，CPU 16 ms 低延迟模式调度至 P-Core，均质 CPU 绑定尾部物理核），也支持手动配置核心亲和性掩码。
@@ -121,7 +121,7 @@ dotnet run --project VoicierVoice.csproj -c Release
 
 ```powershell
 # 在 dist/ 下生成自包含单文件 Release 压缩包（默认 win-x64 与 win-arm64）及 SHA256SUMS.txt
-powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Version 1.1.1
 ```
 
 - `win-x64`：内置 .NET 10 桌面运行时与 `Microsoft.ML.OnnxRuntime.Gpu`，支持 CPU 与 NVIDIA CUDA GPU 加速。

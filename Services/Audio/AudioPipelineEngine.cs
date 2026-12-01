@@ -27,10 +27,13 @@ public sealed class AudioPipelineEngine : IDisposable
     private const int LowLatencyOutputMaxBacklogMs = 96;
     private const int VadHangoverFrames = 10;       // 10 * 32 ms = 320 ms
     private const int SilenceResetThresholdFrames = 5;
+    private const int VoxLockLstmResetThresholdFrames = 125; // 125 * 32 ms = 4.0 s continuous silence
+    private static readonly long PreVadGtcrnRetryBackoffTicks = Stopwatch.Frequency * 15;
     private const double TelemetryIntervalMs = 80.0; // ~12.5 Hz
 
     private readonly AudioDeviceService _deviceService;
     private readonly CpuAffinityManager _affinityManager;
+    private readonly Func<IAudioFilterStage?>? _preVadGtcrnFactory;
     private readonly object _lifecycleLock = new();
     private readonly object _monitorLock = new();
 
@@ -38,6 +41,9 @@ public sealed class AudioPipelineEngine : IDisposable
     private IAudioFilterStage? _vadStage;
     private Func<float>? _vadProbabilityGetter;
     private IAudioFilterStage? _gtcrnStage;
+    private IAudioFilterStage? _preVadGtcrnStage;
+    private int _preVadGtcrnInitInFlight;
+    private long _preVadGtcrnRetryAfterTick;
     private IVoiceIsolatorBackend? _voxLockBackend;
 
     // Pre-allocated hot-path buffers & resamplers
@@ -52,7 +58,9 @@ public sealed class AudioPipelineEngine : IDisposable
     private readonly float[] _captureMonoScratch = new float[16384];
     private readonly float[] _capture16kScratch = new float[16384];
     private readonly float[] _hopInput256 = new float[HopSizeSamples];
+    private readonly float[] _heldRawHop256 = new float[HopSizeSamples];
     private readonly float[] _gtcrnOut256 = new float[HopSizeSamples];
+    private readonly float[] _preVadGtcrnOut256 = new float[HopSizeSamples];
     private readonly float[] _voxStagingIn = new float[2048];
     private readonly float[] _voxOutScratch = new float[2048];
     private readonly float[] _hopOutput256 = new float[HopSizeSamples];
@@ -122,10 +130,12 @@ public sealed class AudioPipelineEngine : IDisposable
         CpuAffinityManager? affinityManager = null,
         IAudioFilterStage? vadStage = null,
         IAudioFilterStage? gtcrnStage = null,
-        IVoiceIsolatorBackend? voxLockBackend = null)
+        IVoiceIsolatorBackend? voxLockBackend = null,
+        Func<IAudioFilterStage?>? preVadGtcrnFactory = null)
     {
         _deviceService = deviceService ?? new AudioDeviceService();
         _affinityManager = affinityManager ?? new CpuAffinityManager();
+        _preVadGtcrnFactory = preVadGtcrnFactory;
         SetStages(vadStage, gtcrnStage, voxLockBackend);
     }
 
@@ -294,6 +304,7 @@ public sealed class AudioPipelineEngine : IDisposable
                 _primaryOutRing.Reset();
                 _monitorOutRing.Reset();
                 Array.Clear(_voxPreloadHistory384);
+                Array.Clear(_heldRawHop256);
                 _silentOutputHops = 0;
                 _primarySilenceFrac = 0;
                 _monitorSilenceFrac = 0;
@@ -306,6 +317,7 @@ public sealed class AudioPipelineEngine : IDisposable
 
                 _vadStage?.ResetState();
                 _gtcrnStage?.ResetState();
+                Volatile.Read(ref _preVadGtcrnStage)?.ResetState();
                 _voxLockBackend?.ResetState();
 
                 _captureDevice = _deviceService.ResolveDevice(settings.SelectedInputDeviceId, DataFlow.Capture)
@@ -796,8 +808,11 @@ public sealed class AudioPipelineEngine : IDisposable
             bool heldHopPreDenoised = false;
             float lastVadProb = 0f;
             bool gtcrnStateClean = true;
-            bool voxStateClean = true;
+            bool preVadGtcrnStateClean = true;
+            bool voxBuffersClean = true;
+            bool voxLstmClean = true;
             bool prevEffectiveVoxActive = false;
+            bool prevVoxEnabled = _voxLockEnabled;
             float inputEnvRms = 0f;
             bool useGtcrnPreVad = false;
 
@@ -822,6 +837,7 @@ public sealed class AudioPipelineEngine : IDisposable
             int lowLoadRecoveryHops = 0;
             int consecutiveOverbudgetChunks = 0;
             int overloadBypassHopsRemaining = 0;
+            bool overloadRecoveryCrossfadePending = false;
 
             while (!token.IsCancellationRequested && _isRunning)
             {
@@ -914,25 +930,87 @@ public sealed class AudioPipelineEngine : IDisposable
 
                     bool vadEnabled = _vadEnabled && _vadStage is { IsInitialized: true };
                     bool gtcrnAvailable = _gtcrnEnabled && _gtcrnStage is { IsInitialized: true };
+                    bool voxEnabledNow = _voxLockEnabled;
+                    if (prevVoxEnabled != voxEnabledNow)
+                    {
+                        prevVoxEnabled = voxEnabledNow;
+                        _voxLockBackend?.ResetState();
+                        voxBuffersClean = true;
+                        voxLstmClean = true;
+                    }
+
+                    bool voxActive = voxEnabledNow && _voxLockBackend is { IsInitialized: true, IsSessionLoaded: true, HasEnrolledVoiceprint: true };
+                    int voxFrameSize = voxActive
+                        ? Math.Clamp(_voxLockBackend!.FrameSizeSamples, HopSizeSamples, _voxOutScratch.Length)
+                        : HopSizeSamples;
+                    if (!voxActive)
+                    {
+                        overloadBypassHopsRemaining = 0;
+                        overloadRecoveryCrossfadePending = false;
+                        consecutiveOverbudgetChunks = 0;
+                        consecutiveHighLoadChunks = 0;
+                    }
+
+                    bool overloadBypassActive = voxActive && overloadBypassHopsRemaining > 0;
+                    bool effectiveVoxActive = voxActive && !overloadBypassActive;
+                    bool voxRanThisHop = false;
+
+                    // Pre-VAD denoising isolation:
+                    // - When VoxLock is active (VoxLock -> GTCRN), NEVER share _gtcrnStage between pre-VAD and post-VoxLock.
+                    //   Under high background noise, lazily spin up an isolated _preVadGtcrnStage for Silero-VAD only;
+                    //   VoxLock always receives raw 16 kHz audio.
+                    // - When VoxLock is inactive (GTCRN only), run _gtcrnStage once ahead of VAD when active/noisy and reuse downstream,
+                    //   skipping the exact true -> false transition hop so _gtcrnStage resets and flushes staged VoxLock hops first.
                     bool hopPreDenoised = false;
                     ReadOnlySpan<float> hopForVad = _hopInput256;
 
-                    // Run GTCRN ahead of Silero-VAD when speech is active or background noise floor is high,
-                    // skipping when an un-denoised held Hop 1 must be processed before Hop 2 to preserve STFT order.
-                    if (gtcrnAvailable &&
-                        (vadSpeechActive || !vadEnabled || useGtcrnPreVad) &&
-                        !(hasHeldSilenceHop && !heldHopPreDenoised))
+                    if (effectiveVoxActive)
                     {
-                        long tGtcrn = Stopwatch.GetTimestamp();
-                        _gtcrnStage!.ProcessFrame(_hopInput256, _gtcrnOut256);
-                        gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
-                        gtcrnStateClean = false;
-                        hopPreDenoised = true;
-                        hopForVad = _gtcrnOut256;
+                        if (vadEnabled && gtcrnAvailable && useGtcrnPreVad)
+                        {
+                            TriggerEnsurePreVadGtcrnStageAsync();
+                            IAudioFilterStage? preVadStage = Volatile.Read(ref _preVadGtcrnStage);
+                            if (preVadStage is { IsInitialized: true })
+                            {
+                                long tPreGtcrn = Stopwatch.GetTimestamp();
+                                preVadStage.ProcessFrame(_hopInput256, _preVadGtcrnOut256);
+                                gtcrnInfMs += (Stopwatch.GetTimestamp() - tPreGtcrn) * ticksToMs;
+                                preVadGtcrnStateClean = false;
+                                hopForVad = _preVadGtcrnOut256;
+                            }
+                        }
+                        else if (!preVadGtcrnStateClean)
+                        {
+                            Volatile.Read(ref _preVadGtcrnStage)?.ResetState();
+                            preVadGtcrnStateClean = true;
+                        }
+                    }
+                    else
+                    {
+                        if (!preVadGtcrnStateClean)
+                        {
+                            Volatile.Read(ref _preVadGtcrnStage)?.ResetState();
+                            preVadGtcrnStateClean = true;
+                        }
+
+                        if (gtcrnAvailable &&
+                            !prevEffectiveVoxActive &&
+                            (vadSpeechActive || !vadEnabled || useGtcrnPreVad) &&
+                            !(hasHeldSilenceHop && !heldHopPreDenoised))
+                        {
+                            long tGtcrn = Stopwatch.GetTimestamp();
+                            _gtcrnStage!.ProcessFrame(_hopInput256, _gtcrnOut256);
+                            gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
+                            gtcrnStateClean = false;
+                            hopPreDenoised = true;
+                            hopForVad = _gtcrnOut256;
+                        }
                     }
 
                     if (vadAccumOffset == 0)
                     {
+                        // Always preserve raw Hop 1 so VoxLock receives unmodified audio on VAD wake-up.
+                        _hopInput256.CopyTo(_heldRawHop256);
                         heldHopPreDenoised = hopPreDenoised;
                     }
 
@@ -975,10 +1053,19 @@ public sealed class AudioPipelineEngine : IDisposable
                                 vadSpeechActive = false;
                                 consecutiveSilenceFrames++;
 
-                                if (consecutiveSilenceFrames >= SilenceResetThresholdFrames && !gtcrnStateClean && !useGtcrnPreVad)
+                                if (consecutiveSilenceFrames >= SilenceResetThresholdFrames &&
+                                    !gtcrnStateClean &&
+                                    (effectiveVoxActive || !useGtcrnPreVad))
                                 {
                                     _gtcrnStage?.ResetState();
                                     gtcrnStateClean = true;
+                                }
+
+                                if (!voxLstmClean && consecutiveSilenceFrames >= VoxLockLstmResetThresholdFrames)
+                                {
+                                    _voxLockBackend?.ResetState();
+                                    voxBuffersClean = true;
+                                    voxLstmClean = true;
                                 }
                             }
                         }
@@ -995,25 +1082,11 @@ public sealed class AudioPipelineEngine : IDisposable
                         lastVadProb = 1f;
                     }
 
-                    bool voxActive = _voxLockEnabled && _voxLockBackend is { IsInitialized: true, IsSessionLoaded: true, HasEnrolledVoiceprint: true };
-                    int voxFrameSize = voxActive
-                        ? Math.Clamp(_voxLockBackend!.FrameSizeSamples, HopSizeSamples, _voxOutScratch.Length)
-                        : HopSizeSamples;
-                    if (!voxActive)
-                    {
-                        overloadBypassHopsRemaining = 0;
-                        consecutiveOverbudgetChunks = 0;
-                        consecutiveHighLoadChunks = 0;
-                    }
-
-                    bool overloadBypassActive = voxActive && overloadBypassHopsRemaining > 0;
-                    bool effectiveVoxActive = voxActive && !overloadBypassActive;
-                    bool voxRanThisHop = false;
-
-                    // Downstream cascade: Silero Gate -> GTCRN (256 hop) -> VoxLock (16 ms or 32 ms chunk)
+                    // Downstream cascade: Silero Gate -> VoxLock (16 ms or 32 ms chunk) -> GTCRN (256 hop)
                     if (vadEnabled && !vadSpeechActive)
                     {
                         overloadBypassHopsRemaining = 0;
+                        overloadRecoveryCrossfadePending = false;
                         consecutiveOverbudgetChunks = 0;
                         consecutiveHighLoadChunks = 0;
                         hopAccumComputeMs = 0.0;
@@ -1045,7 +1118,7 @@ public sealed class AudioPipelineEngine : IDisposable
                             lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(_hopOutput256, out lastOutputPeak);
                             WriteOutputToRings(_hopOutput256, isDigitalSilence: false);
                             _lastEmittedSample16k = 0f;
-                            Array.Clear(_voxPreloadHistory384);
+                            AppendRawToVoxPreloadHistory(_hopInput256);
 
                             // 2. Compensate any staged K=4 half-chunk with digital silence to keep exact 1:1 sample conservation.
                             if (voxStagingCount > 0)
@@ -1059,11 +1132,11 @@ public sealed class AudioPipelineEngine : IDisposable
                                 }
                             }
 
-                            // 3. Reset VoxLock recurrent & OLA buffers cleanly after fade-out and silence flush.
-                            if (!voxStateClean)
+                            // 3. Soft-reset STFT/OLA buffers on short silence while preserving warm VoxLock LSTM memory.
+                            if (!voxBuffersClean)
                             {
-                                _voxLockBackend?.ResetState();
-                                voxStateClean = true;
+                                _voxLockBackend?.SoftResetStreamingBuffers();
+                                voxBuffersClean = true;
                             }
                         }
                         else
@@ -1079,15 +1152,16 @@ public sealed class AudioPipelineEngine : IDisposable
                                 }
                             }
 
-                            if (!voxStateClean)
+                            if (!voxBuffersClean)
                             {
-                                _voxLockBackend?.ResetState();
-                                voxStateClean = true;
+                                _voxLockBackend?.SoftResetStreamingBuffers();
+                                voxBuffersClean = true;
                             }
 
                             if (vadAccumOffset == HopSizeSamples && !hasHeldSilenceHop)
                             {
-                                // Hold the first half-frame (256 samples) instead of emitting premature silence, preserving 1:1 sample conservation for VAD wake-up pre-roll.
+                                // Hold Hop 1 (stored raw in _heldRawHop256) without rolling into _voxPreloadHistory384 yet,
+                                // ensuring zero sample duplication if Hop 2 wakes up Silero-VAD.
                                 hasHeldSilenceHop = true;
                             }
                             else
@@ -1098,9 +1172,11 @@ public sealed class AudioPipelineEngine : IDisposable
                                 if (hasHeldSilenceHop)
                                 {
                                     hasHeldSilenceHop = false;
+                                    AppendRawToVoxPreloadHistory(_heldRawHop256);
                                     WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
                                 }
 
+                                AppendRawToVoxPreloadHistory(_hopInput256);
                                 WriteOutputToRings(_hopOutput256, isDigitalSilence: true);
                             }
                         }
@@ -1114,48 +1190,83 @@ public sealed class AudioPipelineEngine : IDisposable
                             Request16kCrossfade(64);
                         }
 
-                        // Flush any staged VoxLock samples smoothly if VoxLock was disabled mid-speech,
-                        // or prime overlap history + crossfade when VoxLock transitions OFF -> ON live.
-                        if (prevEffectiveVoxActive && !effectiveVoxActive && voxStagingCount > 0)
+                        // Flush any staged raw VoxLock samples smoothly if VoxLock was disabled mid-speech,
+                        // or prime overlap history with contiguous pre-speech ambience when VoxLock transitions OFF -> ON.
+                        if (prevEffectiveVoxActive && !effectiveVoxActive)
                         {
-                            int stagedHops = voxStagingCount / HopSizeSamples;
-                            for (int s = 0; s < stagedHops; s++)
+                            if (!gtcrnStateClean)
                             {
-                                Span<float> stagedSpan = _voxStagingIn.AsSpan(s * HopSizeSamples, HopSizeSamples);
-                                if (s == 0)
-                                {
-                                    Request16kCrossfade(64);
-                                }
-                                Apply16kTransitionCrossfade(stagedSpan);
-                                lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(stagedSpan, out lastOutputPeak);
-                                WriteOutputToRings(stagedSpan);
+                                _gtcrnStage?.ResetState();
+                                gtcrnStateClean = true;
                             }
-                            voxStagingCount = 0;
+
+                            if (voxStagingCount > 0)
+                            {
+                                int stagedHops = voxStagingCount / HopSizeSamples;
+                                for (int s = 0; s < stagedHops; s++)
+                                {
+                                    Span<float> stagedSpan = _voxStagingIn.AsSpan(s * HopSizeSamples, HopSizeSamples);
+                                    if (gtcrnAvailable)
+                                    {
+                                        long tGtcrn = Stopwatch.GetTimestamp();
+                                        _gtcrnStage!.ProcessFrame(stagedSpan, stagedSpan);
+                                        gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
+                                        gtcrnStateClean = false;
+                                    }
+                                    if (s == 0)
+                                    {
+                                        Request16kCrossfade(64);
+                                    }
+                                    Apply16kTransitionCrossfade(stagedSpan);
+                                    lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(stagedSpan, out lastOutputPeak);
+                                    WriteOutputToRings(stagedSpan);
+                                }
+                                voxStagingCount = 0;
+                            }
+                            else
+                            {
+                                Request16kCrossfade(64);
+                            }
+
                             _voxLockBackend?.SoftResetStreamingBuffers();
+                            voxBuffersClean = true;
                         }
                         else if (!prevEffectiveVoxActive && effectiveVoxActive)
                         {
+                            if (!gtcrnStateClean)
+                            {
+                                _gtcrnStage?.ResetState();
+                                gtcrnStateClean = true;
+                            }
+
                             if (_voxLockBackend is VoiceLockStudio.Services.Backends.VoxLockOnnxBackend voxBackend)
                             {
                                 voxBackend.PrimeOverlapHistory(_voxPreloadHistory384);
                             }
-                            Request16kCrossfade(64);
+                            int fadeSamples = overloadRecoveryCrossfadePending ? 128 : 64;
+                            overloadRecoveryCrossfadePending = false;
+                            Request16kCrossfade(fadeSamples);
                         }
                         prevEffectiveVoxActive = effectiveVoxActive;
 
-                        // Flush held wakeup pre-roll hop through the same cascade (no VoxLock bypass, keeps K=4 aligned).
+                        // Flush held wakeup pre-roll hop through the same cascade (raw into VoxLock, keeps K=4 aligned).
                         if (hasHeldSilenceHop)
                         {
                             hasHeldSilenceHop = false;
+                            ReadOnlySpan<float> heldDownstreamSpan = (!effectiveVoxActive && heldHopPreDenoised)
+                                ? _vadAccum512.AsSpan(0, HopSizeSamples)
+                                : _heldRawHop256;
                             ProcessSpeechHop(
-                                _vadAccum512.AsSpan(0, HopSizeSamples),
+                                heldDownstreamSpan,
+                                _heldRawHop256,
                                 ticksToMs,
                                 effectiveVoxActive,
                                 voxFrameSize,
-                                skipGtcrn: heldHopPreDenoised,
+                                skipGtcrn: !effectiveVoxActive && heldHopPreDenoised,
                                 ref voxStagingCount,
                                 ref gtcrnStateClean,
-                                ref voxStateClean,
+                                ref voxBuffersClean,
+                                ref voxLstmClean,
                                 ref gtcrnInfMs,
                                 ref voxLockInfMs,
                                 ref voxRanThisHop,
@@ -1163,16 +1274,20 @@ public sealed class AudioPipelineEngine : IDisposable
                                 ref lastOutputPeak);
                         }
 
-                        ReadOnlySpan<float> currentHopSpan = hopPreDenoised ? _gtcrnOut256 : _hopInput256;
+                        ReadOnlySpan<float> currentHopSpan = (!effectiveVoxActive && hopPreDenoised)
+                            ? _gtcrnOut256
+                            : _hopInput256;
                         ProcessSpeechHop(
                             currentHopSpan,
+                            _hopInput256,
                             ticksToMs,
                             effectiveVoxActive,
                             voxFrameSize,
-                            skipGtcrn: hopPreDenoised,
+                            skipGtcrn: !effectiveVoxActive && hopPreDenoised,
                             ref voxStagingCount,
                             ref gtcrnStateClean,
-                            ref voxStateClean,
+                            ref voxBuffersClean,
+                            ref voxLstmClean,
                             ref gtcrnInfMs,
                             ref voxLockInfMs,
                             ref voxRanThisHop,
@@ -1192,11 +1307,8 @@ public sealed class AudioPipelineEngine : IDisposable
                             overloadBypassHopsRemaining--;
                             if (overloadBypassHopsRemaining == 0)
                             {
-                                if (_voxLockBackend is Backends.VoxLockOnnxBackend voxImpl)
-                                {
-                                    voxImpl.PrimeOverlapHistory(_voxPreloadHistory384);
-                                }
-                                Request16kCrossfade(128);
+                                // Defer PrimeOverlapHistory + 128-sample crossfade to the next hop's OFF -> ON transition.
+                                overloadRecoveryCrossfadePending = true;
                             }
                         }
                         else if (!effectiveVoxActive || voxRanThisHop || _inputRing16k.AvailableRead >= 1600)
@@ -1293,10 +1405,23 @@ public sealed class AudioPipelineEngine : IDisposable
 
                                         if (voxStagingCount > 0)
                                         {
+                                            if (!gtcrnStateClean)
+                                            {
+                                                _gtcrnStage?.ResetState();
+                                                gtcrnStateClean = true;
+                                            }
+
                                             int stagedHops = voxStagingCount / HopSizeSamples;
                                             for (int s = 0; s < stagedHops; s++)
                                             {
                                                 Span<float> stagedSpan = _voxStagingIn.AsSpan(s * HopSizeSamples, HopSizeSamples);
+                                                if (gtcrnAvailable)
+                                                {
+                                                    long tGtcrn = Stopwatch.GetTimestamp();
+                                                    _gtcrnStage!.ProcessFrame(stagedSpan, stagedSpan);
+                                                    gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
+                                                    gtcrnStateClean = false;
+                                                }
                                                 if (s == 0)
                                                 {
                                                     Request16kCrossfade(64);
@@ -1313,6 +1438,7 @@ public sealed class AudioPipelineEngine : IDisposable
                                         }
 
                                         _voxLockBackend?.SoftResetStreamingBuffers();
+                                        voxBuffersClean = true;
                                     }
                                 }
                                 else if (ranFullUnit)
@@ -1552,48 +1678,105 @@ public sealed class AudioPipelineEngine : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AppendRawToVoxPreloadHistory(ReadOnlySpan<float> rawHop256)
+    {
+        const int preloadTail = 384 - HopSizeSamples;
+        _voxPreloadHistory384.AsSpan(HopSizeSamples, preloadTail).CopyTo(_voxPreloadHistory384.AsSpan(0, preloadTail));
+        rawHop256.CopyTo(_voxPreloadHistory384.AsSpan(preloadTail, HopSizeSamples));
+    }
+
+    private void TriggerEnsurePreVadGtcrnStageAsync()
+    {
+        if (_disposed ||
+            _preVadGtcrnFactory is null ||
+            Volatile.Read(ref _preVadGtcrnStage) is { IsInitialized: true } ||
+            Stopwatch.GetTimestamp() < Interlocked.Read(ref _preVadGtcrnRetryAfterTick) ||
+            Interlocked.CompareExchange(ref _preVadGtcrnInitInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            IAudioFilterStage? created = null;
+            try
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                created = _preVadGtcrnFactory();
+                if (created is null)
+                {
+                    Interlocked.Exchange(ref _preVadGtcrnRetryAfterTick, Stopwatch.GetTimestamp() + PreVadGtcrnRetryBackoffTicks);
+                    return;
+                }
+
+                created.Warmup();
+                created.ResetState();
+
+                bool published = false;
+                lock (_lifecycleLock)
+                {
+                    if (!_disposed && _preVadGtcrnStage is null)
+                    {
+                        Volatile.Write(ref _preVadGtcrnStage, created);
+                        published = true;
+                    }
+                }
+
+                if (!published)
+                {
+                    try { created.Dispose(); } catch { }
+                }
+            }
+            catch
+            {
+                try { created?.Dispose(); } catch { }
+                Interlocked.Exchange(ref _preVadGtcrnRetryAfterTick, Stopwatch.GetTimestamp() + PreVadGtcrnRetryBackoffTicks);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _preVadGtcrnInitInFlight, 0);
+            }
+        });
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ProcessSpeechHop(
         ReadOnlySpan<float> hop16k,
+        ReadOnlySpan<float> rawHopForHistory,
         double ticksToMs,
         bool voxActive,
         int voxFrameSize,
         bool skipGtcrn,
         ref int voxStagingCount,
         ref bool gtcrnStateClean,
-        ref bool voxStateClean,
+        ref bool voxBuffersClean,
+        ref bool voxLstmClean,
         ref double gtcrnInfMs,
         ref double voxLockInfMs,
         ref bool voxRanThisHop,
         ref float lastOutputRms,
         ref float lastOutputPeak)
     {
-        ReadOnlySpan<float> current = hop16k;
-
-        if (!skipGtcrn && _gtcrnEnabled && _gtcrnStage is { IsInitialized: true })
-        {
-            long t0 = Stopwatch.GetTimestamp();
-            _gtcrnStage.ProcessFrame(current, _gtcrnOut256);
-            gtcrnInfMs += (Stopwatch.GetTimestamp() - t0) * ticksToMs;
-            current = _gtcrnOut256;
-            gtcrnStateClean = false;
-        }
-
-        // Maintain 384-sample rolling pre-VoxLock history for clickless overload bypass recovery.
-        const int preloadTail = 384 - HopSizeSamples;
-        _voxPreloadHistory384.AsSpan(HopSizeSamples, preloadTail).CopyTo(_voxPreloadHistory384.AsSpan(0, preloadTail));
-        current.CopyTo(_voxPreloadHistory384.AsSpan(preloadTail, HopSizeSamples));
+        // Maintain 384-sample rolling raw pre-VoxLock history for clickless VAD wake-up & overload recovery.
+        AppendRawToVoxPreloadHistory(rawHopForHistory);
 
         if (voxActive)
         {
+            // Cascade order: VoxLock FIRST on raw 16 kHz audio -> post-VoxLock GTCRN cleanup.
             if (voxStagingCount + HopSizeSamples > _voxStagingIn.Length)
             {
                 voxStagingCount = 0;
             }
 
-            current.CopyTo(_voxStagingIn.AsSpan(voxStagingCount, HopSizeSamples));
+            rawHopForHistory.CopyTo(_voxStagingIn.AsSpan(voxStagingCount, HopSizeSamples));
             voxStagingCount += HopSizeSamples;
-            voxStateClean = false;
+            voxBuffersClean = false;
+            voxLstmClean = false;
 
             while (voxStagingCount >= voxFrameSize)
             {
@@ -1610,6 +1793,18 @@ public sealed class AudioPipelineEngine : IDisposable
                 }
                 voxStagingCount = remaining;
 
+                if (_gtcrnEnabled && _gtcrnStage is { IsInitialized: true })
+                {
+                    long tGtcrn = Stopwatch.GetTimestamp();
+                    for (int off = 0; off < voxFrameSize; off += HopSizeSamples)
+                    {
+                        Span<float> subHop = voxOutSpan.Slice(off, HopSizeSamples);
+                        _gtcrnStage.ProcessFrame(subHop, subHop);
+                    }
+                    gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
+                    gtcrnStateClean = false;
+                }
+
                 Apply16kTransitionCrossfade(voxOutSpan);
                 lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(voxOutSpan, out lastOutputPeak);
                 WriteOutputToRings(voxOutSpan);
@@ -1618,6 +1813,16 @@ public sealed class AudioPipelineEngine : IDisposable
         else
         {
             voxStagingCount = 0;
+            ReadOnlySpan<float> current = hop16k;
+            if (!skipGtcrn && _gtcrnEnabled && _gtcrnStage is { IsInitialized: true })
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                _gtcrnStage.ProcessFrame(current, _gtcrnOut256);
+                gtcrnInfMs += (Stopwatch.GetTimestamp() - t0) * ticksToMs;
+                current = _gtcrnOut256;
+                gtcrnStateClean = false;
+            }
+
             current.CopyTo(_hopOutput256);
             Apply16kTransitionCrossfade(_hopOutput256);
             lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(_hopOutput256, out lastOutputPeak);
@@ -1860,6 +2065,7 @@ public sealed class AudioPipelineEngine : IDisposable
 
     public void Dispose()
     {
+        IAudioFilterStage? preVadToDispose = null;
         lock (_lifecycleLock)
         {
             if (_disposed)
@@ -1869,8 +2075,11 @@ public sealed class AudioPipelineEngine : IDisposable
 
             _disposed = true;
             StopInternalLocked();
+            preVadToDispose = _preVadGtcrnStage;
+            Volatile.Write(ref _preVadGtcrnStage, null);
         }
 
+        try { preVadToDispose?.Dispose(); } catch { }
         _dspWorkSignal.Dispose();
         _dspWarmupReady.Dispose();
     }

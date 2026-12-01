@@ -499,37 +499,8 @@
             </StackPanel>
         </Border>
 
-        <!-- Stage 2: GTCRN -->
+        <!-- Stage 2: VoxLock -->
         <Border Style="{StaticResource GallerySettingsRowStyle}" Margin="0,0,0,8">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
-                                   FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
-                                   FontSize="13.5"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,6,0" />
-                        <controls:InfoHintBadge HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageHint}" />
-                    </StackPanel>
-                    <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageSummary}"
-                               FontSize="12"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                               Margin="0,4,0,0" />
-                </StackPanel>
-
-                <CheckBox Grid.Column="1"
-                          Style="{StaticResource FluentToggleSwitchStyle}"
-                          IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
-            </Grid>
-        </Border>
-
-        <!-- Stage 3: VoxLock -->
-        <Border Style="{StaticResource GallerySettingsRowStyle}">
             <StackPanel>
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -606,6 +577,35 @@
                               IsChecked="{Binding VoxLockLowLatencyMode, Mode=TwoWay}" />
                 </Grid>
             </StackPanel>
+        </Border>
+
+        <!-- Stage 3: GTCRN -->
+        <Border Style="{StaticResource GallerySettingsRowStyle}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
+                                   FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,6,0" />
+                        <controls:InfoHintBadge HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageHint}" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageSummary}"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Margin="0,4,0,0" />
+                </StackPanel>
+
+                <CheckBox Grid.Column="1"
+                          Style="{StaticResource FluentToggleSwitchStyle}"
+                          IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
+            </Grid>
         </Border>
 
     </StackPanel>

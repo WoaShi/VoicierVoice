@@ -192,12 +192,12 @@ public static class SelfTestRunner
                     }
                 }
 
-                // 5. E-Core-pinned & CUDA 60-hop Cascade Inference (plus 16ms K=2 low-latency mode & Drop-Oldest RingBuffer check)
-                RunCascadeBenchmark("CPU E-Core Locked (VAD+GTCRN+VoxLock 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCpu, affinity, topology.RecommendedCoreMask, topology.RecommendedProcessorGroup, Log);
+                // 5. E-Core-pinned & CUDA 60-hop Cascade Inference (VAD -> VoxLock -> GTCRN, 32ms K=4 & 16ms K=2)
+                RunCascadeBenchmark("CPU E-Core Locked (VAD+VoxLock+GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCpu, affinity, topology.RecommendedCoreMask, topology.RecommendedProcessorGroup, Log);
 
                 if (cudaAvailable)
                 {
-                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log, maxAttempts: 2);
+                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log, maxAttempts: 2);
                     voxCuda.UnloadSessionKeepProfile();
                 }
 
@@ -226,7 +226,7 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException("CPU Low-Latency VoxLock failed to load enrolled voiceprint.");
                     }
-                    RunCascadeBenchmark("CPU P-Core Low-Latency (VAD+GTCRN+VoxLock 16ms INT8 K=2)", vadCpu, gtcrnCpu, voxCpuLowLat, affinity, pCoreMask, pCoreGroup, Log);
+                    RunCascadeBenchmark("CPU P-Core Low-Latency (VAD+VoxLock+GTCRN 16ms INT8 K=2)", vadCpu, gtcrnCpu, voxCpuLowLat, affinity, pCoreMask, pCoreGroup, Log);
                 }
 
                 if (cudaAvailable)
@@ -246,7 +246,7 @@ public static class SelfTestRunner
                         {
                             throw new InvalidOperationException("CUDA FP16 VoxLock failed to load enrolled voiceprint.");
                         }
-                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD+GTCRN + CUDA VoxLock 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log, maxAttempts: 2);
+                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log, maxAttempts: 2);
 
                         // Verify concurrent CUDA ProcessFrame + voiceprint reload/refresh has no OrtIoBinding race.
                         int cudaFrameSize = voxCudaFp16.FrameSizeSamples;
@@ -302,10 +302,10 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException("CUDA Low-Latency FP16 VoxLock failed to load enrolled voiceprint.");
                     }
-                    RunCascadeBenchmark("Hybrid CUDA Low-Latency (CPU VAD+GTCRN + CUDA VoxLock 16ms FP16 K=2)", vadCpu, gtcrnCpu, voxCudaLowLat, null, 0, 0, Log, maxAttempts: 2, warnOnlyOnHighRtf: true);
+                    RunCascadeBenchmark("Hybrid CUDA Low-Latency (CPU VAD + CUDA VoxLock -> CPU GTCRN 16ms FP16 K=2)", vadCpu, gtcrnCpu, voxCudaLowLat, null, 0, 0, Log, maxAttempts: 2, warnOnlyOnHighRtf: true);
                 }
 
-                // Verify VoxLock SoftResetStreamingBuffers preserves speaker state without cold stall
+                // Verify VoxLock SoftResetStreamingBuffers & PrimeOverlapHistory preserve speaker state without cold stall
                 {
                     int frameLen = voxCpu.FrameSizeSamples;
                     float[] softIn = new float[frameLen];
@@ -332,7 +332,30 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException("SoftResetStreamingBuffers produced zero output on immediate resumed chunk.");
                     }
-                    Log($"[PASS] VoxLock SoftResetStreamingBuffers verified (maxAbs={softMax:F4})");
+
+                    // PrimeOverlapHistory with 384 contiguous pre-speech samples must produce immediate finite non-zero output
+                    float[] preload384 = new float[384];
+                    for (int i = 0; i < preload384.Length; i++)
+                    {
+                        preload384[i] = 0.02f * MathF.Sin(2f * MathF.PI * 220f * i / 16000f);
+                    }
+                    voxCpu.PrimeOverlapHistory(preload384);
+                    Array.Clear(softOut);
+                    voxCpu.ProcessFrame(softIn, softOut);
+                    float primeMax = 0f;
+                    for (int i = 0; i < frameLen; i++)
+                    {
+                        if (!float.IsFinite(softOut[i]))
+                        {
+                            throw new InvalidDataException($"Non-finite output after PrimeOverlapHistory at index {i}.");
+                        }
+                        primeMax = MathF.Max(primeMax, MathF.Abs(softOut[i]));
+                    }
+                    if (primeMax <= 1e-6f)
+                    {
+                        throw new InvalidOperationException("PrimeOverlapHistory produced zero output on immediate resumed chunk.");
+                    }
+                    Log($"[PASS] VoxLock SoftResetStreamingBuffers & PrimeOverlapHistory verified (softMax={softMax:F4}, primeMax={primeMax:F4})");
 
                     // Verify UnloadSessionKeepProfile + EnsureSessionLoaded roundtrip preserves profile and inference
                     voxCpu.UnloadSessionKeepProfile();
@@ -840,6 +863,7 @@ public static class SelfTestRunner
                 double vadTotalMs = 0;
                 int vadRuns = 0;
                 double gtcrnTotalMs = 0;
+                int gtcrnRuns = 0;
                 double voxTotalMs = 0;
                 int voxRuns = 0;
                 double firstVoxMs = 0;
@@ -865,11 +889,8 @@ public static class SelfTestRunner
                         vadRuns++;
                     }
 
-                    long tGtcrn = Stopwatch.GetTimestamp();
-                    gtcrn.ProcessFrame(hopIn, hopGtcrn);
-                    gtcrnTotalMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
-
-                    hopGtcrn.CopyTo(voxStaging.AsSpan(voxStagingCount, hopSamples));
+                    // Cascade order: raw 16 kHz -> VoxLock -> post-VoxLock GTCRN (256-sample hops)
+                    hopIn.CopyTo(voxStaging.AsSpan(voxStagingCount, hopSamples));
                     voxStagingCount += hopSamples;
 
                     while (voxStagingCount >= voxFrameSize)
@@ -891,17 +912,25 @@ public static class SelfTestRunner
                         }
                         voxStagingCount = rem;
 
-                        for (int i = 0; i < voxFrameSize; i++)
+                        for (int off = 0; off < voxFrameSize; off += hopSamples)
                         {
-                            float sample = voxOut[i];
-                            if (!float.IsFinite(sample))
-                            {
-                                throw new InvalidDataException($"Non-finite output sample detected at chunk {voxRuns}, index {i} ({sample}).");
-                            }
+                            long tGtcrn = Stopwatch.GetTimestamp();
+                            gtcrn.ProcessFrame(voxOut.AsSpan(off, hopSamples), hopGtcrn);
+                            gtcrnTotalMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
+                            gtcrnRuns++;
 
-                            if (MathF.Abs(sample) > 1e-6f)
+                            for (int i = 0; i < hopSamples; i++)
                             {
-                                hasNonZeroOutput = true;
+                                float sample = hopGtcrn[i];
+                                if (!float.IsFinite(sample))
+                                {
+                                    throw new InvalidDataException($"Non-finite output sample detected at chunk {voxRuns}, hop offset {off + i} ({sample}).");
+                                }
+
+                                if (MathF.Abs(sample) > 1e-6f)
+                                {
+                                    hasNonZeroOutput = true;
+                                }
                             }
                         }
                     }
@@ -913,7 +942,7 @@ public static class SelfTestRunner
                 }
 
                 double avgVad = vadRuns > 0 ? vadTotalMs / vadRuns : 0.0;
-                double avgGtcrn = gtcrnTotalMs / measuredHops;
+                double avgGtcrn = gtcrnRuns > 0 ? gtcrnTotalMs / gtcrnRuns : 0.0;
                 double avgVox = voxRuns > 0 ? voxTotalMs / voxRuns : 0.0;
                 double totalAudioMs = measuredHops * 16.0;
                 double totalComputeMs = vadTotalMs + gtcrnTotalMs + voxTotalMs;

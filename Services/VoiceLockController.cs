@@ -56,7 +56,8 @@ public sealed class VoiceLockController : IDisposable
             _affinityManager,
             _vadStage,
             _gtcrnStage,
-            _voxLockBackend);
+            _voxLockBackend,
+            preVadGtcrnFactory: CreateIsolatedPreVadGtcrnStage);
 
         _pipelineEngine.TelemetryUpdated += (_, snapshot) => TelemetryUpdated?.Invoke(this, snapshot);
         _pipelineEngine.PipelineFaulted += (_, ex) => PipelineFaulted?.Invoke(this, ex);
@@ -999,6 +1000,31 @@ public sealed class VoiceLockController : IDisposable
             {
                 _disposeCts.Dispose();
             }
+        }
+    }
+
+    private IAudioFilterStage? CreateIsolatedPreVadGtcrnStage()
+    {
+        if (_disposed)
+        {
+            return null;
+        }
+
+        var stage = new GtcrnDenoiserStage();
+        try
+        {
+            stage.Initialize(new AudioStageOptions(
+                ModelsRootDirectory: _modelsRootDirectory,
+                Manifest: _manifest,
+                Backend: ComputeBackend.Cpu,
+                AutoLoadDefaultVoiceprint: false,
+                ElevateOrtThreadPriority: false));
+            return stage;
+        }
+        catch
+        {
+            try { stage.Dispose(); } catch { }
+            return null;
         }
     }
 

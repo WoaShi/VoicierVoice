@@ -655,7 +655,7 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <!-- Bottom Row: 3 Denoising Options (Silero-VAD, GTCRN, VoxLock) -->
+                                <!-- Bottom Row: 3 Denoising Options (Silero-VAD, VoxLock, GTCRN) -->
                                 <Grid Grid.Row="1" Margin="54,12,0,0">
                                     <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
@@ -668,15 +668,6 @@
                                         </StackPanel>
 
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
-                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
-                                                       FontSize="12.5"
-                                                       VerticalAlignment="Center"
-                                                       Margin="0,0,8,0" />
-                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
-                                                      IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
-                                        </StackPanel>
-
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
                                             <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoxLockStageTitle}"
                                                        FontSize="12.5"
                                                        VerticalAlignment="Center"
@@ -686,6 +677,15 @@
                                                       IsEnabled="{Binding CanToggleVoxLock}"
                                                       ToolTipService.ShowOnDisabled="True"
                                                       ToolTip="{Binding VoxLockDisabledTooltip}" />
+                                        </StackPanel>
+
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
+                                                      IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
                                         </StackPanel>
                                     </WrapPanel>
                                 </Grid>

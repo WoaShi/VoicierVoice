@@ -21,6 +21,7 @@ public sealed class CommAudioTrackContext : IDisposable
     private const int RollingCapacity16kSamples = DspSampleRate * 15; // 15s rolling buffer
     private const int OutputPlaybackRingCapacity = 65536; // >= 170 ms @ 384 kHz, >= 1.36 s @ 48 kHz
     private const int VadHangoverBlocks = 10; // ~320 ms tail preservation
+    private const int VoxLockLstmResetThresholdBlocks = 125; // 125 * 32 ms = 4.0 s continuous silence
     private const int DspCrossfadeSamples = 64; // 4 ms @ 16 kHz
     private const int PlaybackCrossfadeSamples = 64;
     private const int HardRebufferEmptyCallbacks = 6;
@@ -99,8 +100,12 @@ public sealed class CommAudioTrackContext : IDisposable
     private bool _wasMutedOnWorker;
     private bool _hasPreRoll;
     private bool _gtcrnStateClean = true;
+    private bool _voxBuffersClean = true;
+    private bool _voxLstmClean = true;
+    private int _consecutiveSilenceBlocks;
     private bool _prevGtcrnOn;
     private bool _prevVoxOn;
+    private bool _prevVoxRunning;
     private float _lastDspSample16k;
     private int _dspFadeInRemaining;
     private float _noiseEnvRms;
@@ -384,6 +389,10 @@ public sealed class CommAudioTrackContext : IDisposable
             {
                 oldStage = _voxLockStage;
                 _voxLockStage = null;
+                _voxBuffersClean = true;
+                _voxLstmClean = true;
+                _consecutiveSilenceBlocks = 0;
+                _prevVoxRunning = false;
             }
             DisposeVoxStageDeferred(oldStage);
         }
@@ -472,6 +481,10 @@ public sealed class CommAudioTrackContext : IDisposable
         {
             toDispose = _voxLockStage;
             _voxLockStage = null;
+            _voxBuffersClean = true;
+            _voxLstmClean = true;
+            _consecutiveSilenceBlocks = 0;
+            _prevVoxRunning = false;
         }
 
         DisposeVoxStageDeferred(toDispose);
@@ -1162,6 +1175,9 @@ public sealed class CommAudioTrackContext : IDisposable
                                 _gtcrnStage?.ResetState();
                                 _gtcrnStateClean = true;
                                 _voxLockStage?.ResetState();
+                                _voxBuffersClean = true;
+                                _voxLstmClean = true;
+                                _consecutiveSilenceBlocks = 0;
                             }
                             Interlocked.Exchange(ref _consumerClearOutputRing, 1);
                         }
@@ -1436,6 +1452,8 @@ public sealed class CommAudioTrackContext : IDisposable
             _hasPreRoll = false;
             _prevGtcrnOn = false;
             _prevVoxOn = false;
+            _prevVoxRunning = false;
+            _consecutiveSilenceBlocks = 0;
             input512.CopyTo(output512);
             ApplyDspFadeIn(output512);
             _lastDspSample16k = output512[^1];
@@ -1450,6 +1468,9 @@ public sealed class CommAudioTrackContext : IDisposable
                 return;
             }
 
+            bool voxEngaged = voxOn && IsVoiceprintEnrolled && _voxLockStage is { IsInitialized: true, HasEnrolledVoiceprint: true };
+            bool voxRunning = voxEngaged && _voxLockStage!.IsSessionLoaded;
+
             if (_prevGtcrnOn != gtcrnOn)
             {
                 _prevGtcrnOn = gtcrnOn;
@@ -1462,12 +1483,29 @@ public sealed class CommAudioTrackContext : IDisposable
             {
                 _prevVoxOn = voxOn;
                 _voxLockStage?.ResetState();
+                _voxBuffersClean = true;
+                _voxLstmClean = true;
+                _consecutiveSilenceBlocks = 0;
                 _dspFadeInRemaining = DspCrossfadeSamples;
             }
 
+            if (_prevVoxRunning != voxRunning)
+            {
+                _prevVoxRunning = voxRunning;
+                if (!_gtcrnStateClean)
+                {
+                    _gtcrnStage?.ResetState();
+                    _gtcrnStateClean = true;
+                }
+                _dspFadeInRemaining = DspCrossfadeSamples;
+            }
+
+            // When VoxLock is engaged, keep raw 16 kHz audio into Silero-VAD & VoxLock and run GTCRN post-VoxLock
+            // (never share a single GTCRN instance between pre-VAD and post-VoxLock).
+            // Only use pre-VAD GTCRN when VoxLock is not engaged.
             bool gtcrnReady = gtcrnOn && _gtcrnStage is { IsInitialized: true };
             bool ranGtcrnPre = false;
-            if (gtcrnReady && (!vadOn || !_wasVadGated || _useGtcrnPreVad))
+            if (!voxEngaged && gtcrnReady && (!vadOn || !_wasVadGated || _useGtcrnPreVad))
             {
                 _gtcrnStage!.ProcessFrame(input512.Slice(0, GtcrnHopSamples), _blockWork.AsSpan(0, GtcrnHopSamples));
                 _gtcrnStage.ProcessFrame(input512.Slice(GtcrnHopSamples, GtcrnHopSamples), _blockWork.AsSpan(GtcrnHopSamples, GtcrnHopSamples));
@@ -1486,6 +1524,7 @@ public sealed class CommAudioTrackContext : IDisposable
                 if (_vadStage.LastSpeechProbability >= VadThreshold)
                 {
                     _hangoverRemaining = VadHangoverBlocks;
+                    _consecutiveSilenceBlocks = 0;
                     isSpeech = true;
                 }
                 else if (_hangoverRemaining > 0)
@@ -1498,9 +1537,14 @@ public sealed class CommAudioTrackContext : IDisposable
                     isSpeech = false;
                 }
             }
+            else
+            {
+                _consecutiveSilenceBlocks = 0;
+            }
 
             if (vadOn && !isSpeech)
             {
+                _consecutiveSilenceBlocks++;
                 if (!_wasVadGated)
                 {
                     _wasVadGated = true;
@@ -1515,25 +1559,34 @@ public sealed class CommAudioTrackContext : IDisposable
                         }
                     }
                     _lastDspSample16k = 0f;
-
-                    _voxLockStage?.ResetState();
-                    if (!_useGtcrnPreVad && !_gtcrnStateClean)
-                    {
-                        _gtcrnStage?.ResetState();
-                        _gtcrnStateClean = true;
-                    }
                 }
                 else
                 {
                     output512.Clear();
-                    if (!_useGtcrnPreVad && !_gtcrnStateClean)
-                    {
-                        _gtcrnStage?.ResetState();
-                        _gtcrnStateClean = true;
-                    }
-                    input512.CopyTo(_preRoll512);
-                    _hasPreRoll = true;
                 }
+
+                // Short silence: soft-reset STFT/OLA buffers only (keeps VoxLock LSTM memory warm).
+                // Long silence (>= 4.0 s): full ResetState().
+                if (!_voxBuffersClean)
+                {
+                    _voxLockStage?.SoftResetStreamingBuffers();
+                    _voxBuffersClean = true;
+                }
+                if (!_voxLstmClean && _consecutiveSilenceBlocks >= VoxLockLstmResetThresholdBlocks)
+                {
+                    _voxLockStage?.ResetState();
+                    _voxBuffersClean = true;
+                    _voxLstmClean = true;
+                }
+
+                if ((voxEngaged || !_useGtcrnPreVad) && !_gtcrnStateClean)
+                {
+                    _gtcrnStage?.ResetState();
+                    _gtcrnStateClean = true;
+                }
+
+                input512.CopyTo(_preRoll512);
+                _hasPreRoll = true;
                 return;
             }
 
@@ -1543,26 +1596,22 @@ public sealed class CommAudioTrackContext : IDisposable
                 _lastDspSample16k = 0f;
                 _dspFadeInRemaining = DspCrossfadeSamples;
 
-                if (voxOn && IsVoiceprintEnrolled && _hasPreRoll &&
-                    _voxLockStage is { IsInitialized: true, IsSessionLoaded: true, HasEnrolledVoiceprint: true })
+                if (voxEngaged && _hasPreRoll &&
+                    _voxLockStage is { IsSessionLoaded: true })
                 {
                     _voxLockStage.PrimeOverlapHistory(_preRoll512.AsSpan(DspBlockSamples - 384, 384));
                 }
                 _hasPreRoll = false;
             }
 
-            if (gtcrnReady && !ranGtcrnPre)
+            if (voxEngaged)
             {
-                _gtcrnStage!.ProcessFrame(_blockWork.AsSpan(0, GtcrnHopSamples), _blockWork.AsSpan(0, GtcrnHopSamples));
-                _gtcrnStage.ProcessFrame(_blockWork.AsSpan(GtcrnHopSamples, GtcrnHopSamples), _blockWork.AsSpan(GtcrnHopSamples, GtcrnHopSamples));
-                _gtcrnStateClean = false;
-            }
-
-            if (voxOn && IsVoiceprintEnrolled && _voxLockStage is { IsInitialized: true, HasEnrolledVoiceprint: true })
-            {
-                if (_voxLockStage.IsSessionLoaded)
+                // Stage 1: VoxLock FIRST on raw 16 kHz input.
+                if (_voxLockStage!.IsSessionLoaded)
                 {
                     _voxLockStage.ProcessFrame(_blockWork, output512);
+                    _voxBuffersClean = false;
+                    _voxLstmClean = false;
                 }
                 else
                 {
@@ -1572,9 +1621,23 @@ public sealed class CommAudioTrackContext : IDisposable
                     }
                     _blockWork.AsSpan().CopyTo(output512);
                 }
+
+                // Stage 2: Post-VoxLock GTCRN cleanup.
+                if (gtcrnReady)
+                {
+                    _gtcrnStage!.ProcessFrame(output512.Slice(0, GtcrnHopSamples), output512.Slice(0, GtcrnHopSamples));
+                    _gtcrnStage.ProcessFrame(output512.Slice(GtcrnHopSamples, GtcrnHopSamples), output512.Slice(GtcrnHopSamples, GtcrnHopSamples));
+                    _gtcrnStateClean = false;
+                }
             }
             else
             {
+                if (gtcrnReady && !ranGtcrnPre)
+                {
+                    _gtcrnStage!.ProcessFrame(_blockWork.AsSpan(0, GtcrnHopSamples), _blockWork.AsSpan(0, GtcrnHopSamples));
+                    _gtcrnStage.ProcessFrame(_blockWork.AsSpan(GtcrnHopSamples, GtcrnHopSamples), _blockWork.AsSpan(GtcrnHopSamples, GtcrnHopSamples));
+                    _gtcrnStateClean = false;
+                }
                 _blockWork.AsSpan().CopyTo(output512);
             }
 

@@ -15,13 +15,13 @@
 
 ## Overview
 
-**VoicierVoice** is a Windows 10 / 11 desktop application built on **[VoxLock](https://github.com/arbazsiddiqui/voxlock)** for real-time voice denoising and target-speaker isolation. By chaining Silero VAD, GTCRN, and VoxLock using a 5-second local voice sample, it isolates the enrolled speaker's voice while suppressing background noise and nearby speech. It also supports per-speaker remote voice denoising for supported web voice platforms via a browser userscript bridge.
+**VoicierVoice** is a Windows 10 / 11 desktop application built on **[VoxLock](https://github.com/arbazsiddiqui/voxlock)** for real-time voice denoising and target-speaker isolation. By chaining Silero VAD, VoxLock, and GTCRN using a 5-second local voice sample, it isolates the enrolled speaker's voice while suppressing background noise and nearby speech. It also supports per-speaker remote voice denoising for supported web voice platforms via a browser userscript bridge.
 
 ### Features
 - **Microphone Denoising Pipeline**: Processes 16 kHz mono audio frames sequentially through three ONNX stages:
   1. **Silero VAD**: Real-time voice activity detection (32 ms / 512 samples). Enters idle sleep and bypasses downstream inference when speech probability drops below threshold.
-  2. **GTCRN**: Streaming speech enhancement model (16 ms / 256 samples) for suppressing stationary background noise.
-  3. **VoxLock**: Target-speaker extraction conditioned on a local 5-second voiceprint embedding, supporting `INT8`, `INT8 Full`, and `FP16` variants as well as standard 32 ms and low-latency 16 ms chunk modes (`FP16` is used in CUDA GPU mode).
+  2. **VoxLock**: Target-speaker extraction conditioned on a local 5-second voiceprint embedding directly from raw spectrum, supporting `INT8`, `INT8 Full`, and `FP16` variants as well as standard 32 ms and low-latency 16 ms chunk modes (`FP16` is used in CUDA GPU mode).
+  3. **GTCRN**: Streaming speech enhancement model (16 ms / 256 samples) running after voiceprint extraction to further suppress residual stationary background noise.
 - **Voice Comm Denoise**: Captures per-speaker remote audio tracks from web voice channels via a Tampermonkey userscript and local WebSocket bridge. Supports independent Silero VAD / GTCRN / VoxLock toggles, volume/mute controls, local 5-second voiceprint recording/playback/deletion isolated by platform and speaker ID, and stereo or 5.1 / 7.1 multi-channel mixing to physical headphones or speakers. Supports Oopz, with KOOK and Discord web channels currently in Beta.
 - **WASAPI Audio Stream**: Uses event-driven WASAPI Capture (120 ms, with 30 ms polling fallback) and WASAPI Render (32 ms / 38 ms pre-buffer in standard mode; 24 ms / 26 ms pre-buffer in low-latency mode), an adaptive anti-aliasing streaming resampler (44.1 / 48 / 96 / 192 kHz input and up to 384 kHz output), smooth crossfade transitions, automatic virtual audio endpoint detection, and fault recovery on device changes.
 - **Compute Backend & Core Affinity**: Supports CPU single-thread affinity locking and NVIDIA CUDA GPU acceleration (offloading VoxLock to GPU while keeping lightweight VAD and GTCRN on CPU). Automatically detects hybrid CPU topologies (binding compute E-Cores while avoiding LP-E cores in standard mode, P-Cores in CPU 16 ms low-latency mode, or tail physical cores on uniform CPUs), with optional manual core selection.
@@ -121,7 +121,7 @@ dotnet run --project VoicierVoice.csproj -c Release
 
 ```powershell
 # Generate self-contained single-file release zips (win-x64 and win-arm64) and SHA256SUMS.txt under dist/
-powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Version 1.1.0
+powershell -ExecutionPolicy Bypass -File scripts/build_releases.ps1 -Version 1.1.1
 ```
 
 - `win-x64`: Bundles .NET 10 Desktop Runtime and `Microsoft.ML.OnnxRuntime.Gpu` (supports both CPU and NVIDIA CUDA GPU acceleration).

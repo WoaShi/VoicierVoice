@@ -199,11 +199,11 @@ public sealed class AppStrings : ObservableObject
 
     public string GtcrnStageTitle => "GTCRN";
     public string GtcrnStageSummary => L(
-        "超轻量语音增强模型，优先消除键盘声与风扇底噪",
-        "Ultra-light speech enhancer suppressing steady keyboard and fan noise");
+        "超轻量语音增强模型，深度清理残余键盘声与风扇底噪",
+        "Ultra-light speech enhancer removing residual keyboard and fan noise");
     public string GtcrnStageHint => L(
-        "GTCRN 单帧推理耗时低于 1.8 ms，在声纹提取前先行清除稳态环境底噪与高频杂音，提升分离纯净度。",
-        "GTCRN runs in under 1.8 ms per frame, cleaning steady background noise before voiceprint extraction.");
+        "GTCRN 单帧推理耗时低于 1.8 ms，在声纹提取后进一步清理残余稳态环境底噪与高频杂音，提升最终纯净度。",
+        "GTCRN runs in under 1.8 ms per frame, cleaning residual steady background noise after voiceprint extraction.");
 
     public string VoxLockStageTitle => "VoxLock";
     public string VoxLockStageSummary => L(
@@ -353,7 +353,7 @@ public sealed class AppStrings : ObservableObject
         "实时人声活动检测与静音休眠门控",
         "Real-time voice activity detection & idle sleep gating");
     public string AboutGtcrnDesc => L(
-        "超轻量级流式语音增强前置降噪",
+        "超轻量级流式语音增强后置降噪",
         "Ultra-lightweight streaming speech enhancement denoiser");
     public string AboutOrtDesc => L(
         "CPU 与 NVIDIA CUDA 神经网络推理引擎",
