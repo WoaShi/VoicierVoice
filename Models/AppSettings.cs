@@ -60,6 +60,7 @@ public sealed class AppSettings
     public bool VoxLockEnabled { get; set; } = true;
     public VoxLockModelVariant VoxLockVariant { get; set; } = VoxLockModelVariant.Int8;
     public bool VoxLockLowLatencyMode { get; set; }
+    public bool VoxLockSvGateEnabled { get; set; } = true;
 
     public ComputeBackend ComputeBackend { get; set; } = ComputeBackend.Cpu;
 
@@ -106,6 +107,7 @@ public sealed class AppSettings
         VoxLockEnabled = VoxLockEnabled,
         VoxLockVariant = VoxLockVariant,
         VoxLockLowLatencyMode = VoxLockLowLatencyMode,
+        VoxLockSvGateEnabled = VoxLockSvGateEnabled,
         ComputeBackend = ComputeBackend,
         AutoAffinityEnabled = AutoAffinityEnabled,
         SelectedCoreMask = SelectedCoreMask,

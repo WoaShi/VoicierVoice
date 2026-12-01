@@ -12,6 +12,7 @@ releases/
 *.log
 user_raw_voice.wav
 voiceprint_cache_*.bin
+sv_cache_*.bin
 
 # Python
 __pycache__/

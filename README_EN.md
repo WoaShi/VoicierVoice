@@ -20,7 +20,7 @@
 ### Features
 - **Microphone Denoising Pipeline**: Processes 16 kHz mono audio frames sequentially through three ONNX stages:
   1. **Silero VAD**: Real-time voice activity detection (32 ms / 512 samples). Enters idle sleep and bypasses downstream inference when speech probability drops below threshold.
-  2. **VoxLock**: Target-speaker extraction conditioned on a local 5-second voiceprint embedding directly from raw spectrum, supporting `INT8`, `INT8 Full`, and `FP16` variants as well as standard 32 ms and low-latency 16 ms chunk modes (`FP16` is used in CUDA GPU mode).
+  2. **VoxLock**: Target-speaker extraction conditioned on a local 5-second voiceprint embedding directly from raw spectrum, supporting `INT8`, `INT8 Full`, and `FP16` variants as well as standard 32 ms and low-latency 16 ms chunk modes (`FP16` is used in CUDA GPU mode), with an optional asynchronous **CAM++ Speaker Verification Gate (SV Gate)** (0 ms added audio latency) to suppress close-mic solo non-target speech in quiet environments.
   3. **GTCRN**: Streaming speech enhancement model (16 ms / 256 samples) running after voiceprint extraction to further suppress residual stationary background noise.
 - **Voice Comm Denoise**: Captures per-speaker remote audio tracks from web voice channels via a Tampermonkey userscript and local WebSocket bridge. Supports independent Silero VAD / GTCRN / VoxLock toggles, volume/mute controls, local 5-second voiceprint recording/playback/deletion isolated by platform and speaker ID, and stereo or 5.1 / 7.1 multi-channel mixing to physical headphones or speakers. Supports Oopz, with KOOK and Discord web channels currently in Beta.
 - **WASAPI Audio Stream**: Uses event-driven WASAPI Capture (120 ms, with 30 ms polling fallback) and WASAPI Render (32 ms / 38 ms pre-buffer in standard mode; 24 ms / 26 ms pre-buffer in low-latency mode), an adaptive anti-aliasing streaming resampler (44.1 / 48 / 96 / 192 kHz input and up to 384 kHz output), smooth crossfade transitions, automatic virtual audio endpoint detection, and fault recovery on device changes.
@@ -37,6 +37,7 @@
 - **[VoxLock](https://github.com/arbazsiddiqui/voxlock)**: Core target-speaker extraction and voiceprint enrollment model (model weights from [`arbazsiddiqui/voxlock`](https://huggingface.co/arbazsiddiqui/voxlock): `enroll.onnx`, `enroll_fp16.onnx`, `chunk_int8.onnx`, `chunk_int8_full.onnx`, `chunk_fp16.onnx`). Reference: Siddiqui, A. (2026). *VoxLock: Target-Speaker Extraction for Voice Agents Without an Enrollment Step*. arXiv preprint. <https://arxiv.org/abs/2610.40727> (see [CITATION.cff](CITATION.cff)).
 - **[Silero VAD](https://github.com/snakers4/silero-vad)**: Voice activity detection model (`silero_vad.onnx`).
 - **[GTCRN](https://github.com/Xiaobin-Rong/gtcrn)** / **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)**: Streaming speech enhancement model (`gtcrn_simple.onnx`).
+- **[3D-Speaker CAM++](https://github.com/modelscope/3D-Speaker)**: Asynchronous speaker verification gate model (`campplus_zh_en.onnx`).
 
 ### 2. Runtime & Open-Source Libraries
 | Component / NuGet Package | Version | Purpose | Repository |

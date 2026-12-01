@@ -26,6 +26,8 @@ public sealed class VoiceLockController : IDisposable
     private readonly SileroVadStage _vadStage = new();
     private readonly GtcrnDenoiserStage _gtcrnStage = new();
     private readonly VoxLockOnnxBackend _voxLockBackend = new();
+    private readonly CampPlusEmbedder _svEmbedder = new();
+    private SpeakerVerificationGate? _svGate;
     private readonly AudioDeviceService _deviceService = new();
     private readonly CpuAffinityManager _affinityManager = new();
     private readonly VoiceprintRecorderService _recorderService;
@@ -75,6 +77,7 @@ public sealed class VoiceLockController : IDisposable
     public TelemetrySnapshot LatestTelemetry => _pipelineEngine.LatestTelemetry;
     public VoiceprintProfileInfo? CurrentVoiceprint => _voxLockBackend.CurrentVoiceprint;
     public bool HasEnrolledVoiceprint => _voxLockBackend.HasEnrolledVoiceprint;
+    public CampPlusEmbedder SharedSvEmbedder => _svEmbedder;
 
     public string ActiveProviderSummary { get; private set; } = AppStrings.Current.FormatBackendBanner(ComputeBackend.Cpu);
     public string? ProviderFallbackWarning { get; private set; }
@@ -352,7 +355,7 @@ public sealed class VoiceLockController : IDisposable
         }
     }
 
-    public void UpdateStageFlags(bool vadEnabled, float vadThreshold, bool gtcrnEnabled, bool voxLockEnabled)
+    public void UpdateStageFlags(bool vadEnabled, float vadThreshold, bool gtcrnEnabled, bool voxLockEnabled, bool? voxLockSvGateEnabled = null)
     {
         if (_disposed)
         {
@@ -364,13 +367,26 @@ public sealed class VoiceLockController : IDisposable
         _settings.VadThreshold = clampedThreshold;
         _settings.GtcrnEnabled = gtcrnEnabled;
         _settings.VoxLockEnabled = voxLockEnabled;
+        if (voxLockSvGateEnabled.HasValue)
+        {
+            _settings.VoxLockSvGateEnabled = voxLockSvGateEnabled.Value;
+        }
 
         ScheduleDebouncedSave();
 
-        if (voxLockEnabled && _isInitialized && !_voxLockBackend.IsSessionLoaded &&
+        bool needVoxReload = voxLockEnabled && _isInitialized && !_voxLockBackend.IsSessionLoaded;
+        bool needSvLazyInit = _settings.VoxLockSvGateEnabled && _isInitialized &&
+                              (!_svEmbedder.IsInitialized || _svGate is null ||
+                               (_svGate is { HasProfile: false } && ResolveExistingVoiceprintWavPath() is not null));
+
+        if ((needVoxReload || needSvLazyInit) &&
             TryCaptureDisposeToken(out CancellationToken disposeToken))
         {
-            CancelScheduledIdleUnload();
+            if (needVoxReload)
+            {
+                CancelScheduledIdleUnload();
+            }
+
             _ = Task.Run(async () =>
             {
                 bool acquired = false;
@@ -387,6 +403,15 @@ public sealed class VoiceLockController : IDisposable
                     if (!_disposed && _isInitialized && _settings.VoxLockEnabled && !_voxLockBackend.IsSessionLoaded)
                     {
                         _voxLockBackend.EnsureSessionLoaded();
+                    }
+
+                    if (!_disposed && _isInitialized && _settings.VoxLockSvGateEnabled)
+                    {
+                        TryEnsureSvGateInitializedLocked();
+                        if (_svGate is { HasProfile: false })
+                        {
+                            SyncSvProfileFromWav(ResolveExistingVoiceprintWavPath());
+                        }
                     }
                 }
                 catch
@@ -598,6 +623,7 @@ public sealed class VoiceLockController : IDisposable
             {
                 effectiveToken.ThrowIfCancellationRequested();
                 VoiceprintProfileInfo enrolled = _voxLockBackend.EnrollVoiceprint(wavPath);
+                SyncSvProfileFromWav(enrolled.SourceWavPath, forceRebuild: true);
                 _settings.VoiceprintWavPath = enrolled.SourceWavPath;
                 _settings.Save();
                 return enrolled;
@@ -700,7 +726,43 @@ public sealed class VoiceLockController : IDisposable
 
         _voxLockBackend.Initialize(voxLockOptions);
 
+        if (_settings.VoxLockSvGateEnabled)
+        {
+            TryEnsureSvGateInitializedLocked();
+        }
+        else if (_svGate is not null)
+        {
+            _svGate.IsEnabled = false;
+        }
+
         UpdateActiveProviderSummary();
+    }
+
+    private void TryEnsureSvGateInitializedLocked()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_svEmbedder.IsInitialized)
+            {
+                _svEmbedder.Initialize(_modelsRootDirectory, _manifest);
+            }
+
+            if (_svEmbedder.IsInitialized)
+            {
+                _svGate ??= new SpeakerVerificationGate(_svEmbedder, "VoicierVoice-Mic-SV-Gate", ThreadPriority.AboveNormal);
+                _svGate.IsEnabled = _settings.VoxLockSvGateEnabled;
+                _pipelineEngine.SetSpeakerVerificationGate(_svGate);
+            }
+        }
+        catch
+        {
+            // Non-fatal: keep VAD / GTCRN / VoxLock operational if campplus_zh_en.onnx is missing or fails to load.
+        }
     }
 
     private ComputeBackend ResolveActiveComputeBackend()
@@ -749,14 +811,62 @@ public sealed class VoiceLockController : IDisposable
 
         if (!forceRebuild && _voxLockBackend.HasEnrolledVoiceprint && _voxLockBackend.CurrentVoiceprint is not null)
         {
+            if (_svGate is { HasProfile: false })
+            {
+                await Task.Run(() =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SyncSvProfileFromWav(wavPath);
+                }, cancellationToken).ConfigureAwait(false);
+            }
             return _voxLockBackend.CurrentVoiceprint;
         }
 
         return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return _voxLockBackend.LoadOrRebuildVoiceprintCache(wavPath, forceRebuild);
+            VoiceprintProfileInfo? profile = _voxLockBackend.LoadOrRebuildVoiceprintCache(wavPath, forceRebuild);
+            if (profile is not null)
+            {
+                SyncSvProfileFromWav(profile.SourceWavPath, forceRebuild);
+            }
+            return profile;
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void SyncSvProfileFromWav(string? wavPath, bool forceRebuild = false)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_settings.VoxLockSvGateEnabled && (_svGate is null || !_svEmbedder.IsInitialized))
+        {
+            TryEnsureSvGateInitializedLocked();
+        }
+
+        if (_svGate is null)
+        {
+            return;
+        }
+
+        if (!_svEmbedder.IsInitialized || string.IsNullOrWhiteSpace(wavPath) || !File.Exists(wavPath))
+        {
+            _svGate.SetProfile(null);
+            return;
+        }
+
+        try
+        {
+            SpeakerVerificationProfile svProfile = _svEmbedder.LoadOrBuildProfileForWav(wavPath, forceRebuild);
+            _svGate.SetProfile(svProfile);
+        }
+        catch
+        {
+            // Clear any previous speaker's SV profile so a failed extraction never mutes the newly enrolled speaker.
+            _svGate.SetProfile(null);
+        }
     }
 
     private void CancelScheduledIdleUnload()
@@ -985,7 +1095,10 @@ public sealed class VoiceLockController : IDisposable
         {
             _pipelineEngine.Dispose();
             _recorderService.Dispose();
+            _svGate?.Dispose();
+            _svGate = null;
             _voxLockBackend.Dispose();
+            _svEmbedder.Dispose();
             _gtcrnStage.Dispose();
             _vadStage.Dispose();
         }

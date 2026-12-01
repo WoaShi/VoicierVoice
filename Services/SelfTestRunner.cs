@@ -44,16 +44,21 @@ public static class SelfTestRunner
             logWriter.WriteLine(formatted);
         }
 
+        bool skipRtfBench = args.Any(a => string.Equals(a, "--skip-rtf-bench", StringComparison.OrdinalIgnoreCase));
         Log("=== VoicierVoice Self-Test Started ===");
         Log($"BaseDirectory: {AppContext.BaseDirectory}");
+        if (skipRtfBench)
+        {
+            Log("Mode: --skip-rtf-bench (strict RTF >= 0.95 throws suppressed; numerical & functional checks still run)");
+        }
 
         try
         {
             // 1. ModelManifest & ONNX files
             ModelManifest manifest = ModelManifest.LoadDefault(AppContext.BaseDirectory);
-            if (manifest.Models.Count != 7)
+            if (manifest.Models.Count != 8)
             {
-                throw new InvalidDataException($"Expected 7 ONNX models in manifest, found {manifest.Models.Count}.");
+                throw new InvalidDataException($"Expected 8 ONNX models in manifest, found {manifest.Models.Count}.");
             }
 
             bool allowTrimmedFp16 = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
@@ -193,11 +198,11 @@ public static class SelfTestRunner
                 }
 
                 // 5. E-Core-pinned & CUDA 60-hop Cascade Inference (VAD -> VoxLock -> GTCRN, 32ms K=4 & 16ms K=2)
-                RunCascadeBenchmark("CPU E-Core Locked (VAD+VoxLock+GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCpu, affinity, topology.RecommendedCoreMask, topology.RecommendedProcessorGroup, Log);
+                RunCascadeBenchmark("CPU E-Core Locked (VAD+VoxLock+GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCpu, affinity, topology.RecommendedCoreMask, topology.RecommendedProcessorGroup, Log, warnOnlyOnHighRtf: skipRtfBench);
 
                 if (cudaAvailable)
                 {
-                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log, maxAttempts: 2);
+                    RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms INT8 K=4)", vadCpu, gtcrnCpu, voxCuda, null, 0, 0, Log, maxAttempts: 2, warnOnlyOnHighRtf: skipRtfBench);
                     voxCuda.UnloadSessionKeepProfile();
                 }
 
@@ -226,7 +231,7 @@ public static class SelfTestRunner
                     {
                         throw new InvalidOperationException("CPU Low-Latency VoxLock failed to load enrolled voiceprint.");
                     }
-                    RunCascadeBenchmark("CPU P-Core Low-Latency (VAD+VoxLock+GTCRN 16ms INT8 K=2)", vadCpu, gtcrnCpu, voxCpuLowLat, affinity, pCoreMask, pCoreGroup, Log);
+                    RunCascadeBenchmark("CPU P-Core Low-Latency (VAD+VoxLock+GTCRN 16ms INT8 K=2)", vadCpu, gtcrnCpu, voxCpuLowLat, affinity, pCoreMask, pCoreGroup, Log, warnOnlyOnHighRtf: skipRtfBench);
                 }
 
                 if (cudaAvailable)
@@ -246,7 +251,7 @@ public static class SelfTestRunner
                         {
                             throw new InvalidOperationException("CUDA FP16 VoxLock failed to load enrolled voiceprint.");
                         }
-                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log, maxAttempts: 2);
+                        RunCascadeBenchmark("Hybrid CUDA (CPU VAD + CUDA VoxLock -> CPU GTCRN 32ms FP16 K=4)", vadCpu, gtcrnCpu, voxCudaFp16, null, 0, 0, Log, maxAttempts: 2, warnOnlyOnHighRtf: skipRtfBench);
 
                         // Verify concurrent CUDA ProcessFrame + voiceprint reload/refresh has no OrtIoBinding race.
                         int cudaFrameSize = voxCudaFp16.FrameSizeSamples;
@@ -397,6 +402,9 @@ public static class SelfTestRunner
 
                 // Verify VoxLock short enrollment circular tiling & spike-resistant windowing
                 VerifyVoxLockShortEnrollmentTiling(manifest, Log);
+
+                // Verify VoxLock + CAM++ Speaker Verification Gate (Male A pass, close-mic Male B cutoff, Male A takeover)
+                VerifyVoxLockSpeakerVerificationGate(manifest, Log);
 
                 // Verify Anti-Stutter RingBufferWaveProvider Micro-Underrun Immediate Recovery
                 AudioPipelineEngine.VerifyMicroUnderrunImmediateRecoveryForSelfTest();
@@ -2147,6 +2155,591 @@ public static class SelfTestRunner
         }
     }
 
+    private static void VerifyVoxLockSpeakerVerificationGate(ModelManifest manifest, Action<string> log)
+    {
+        using var embedder = new CampPlusEmbedder();
+        embedder.Initialize(AppContext.BaseDirectory, manifest);
+        if (!embedder.IsInitialized)
+        {
+            throw new InvalidOperationException("CampPlusEmbedder failed to initialize.");
+        }
+
+        string? maleAEnrollWav = FindRepoAssetPath("promo", "corpus", "target_enroll.wav")
+            ?? FindRepoAssetPath("promo", "corpus", "target_row16.wav");
+        string? maleATestWav = FindRepoAssetPath("promo", "corpus", "target_clean.wav")
+            ?? maleAEnrollWav;
+        string? maleBWav = FindRepoAssetPath("promo", "corpus", "interf_row37.wav");
+
+        if (maleAEnrollWav is null || maleATestWav is null || maleBWav is null)
+        {
+            // Standalone dist package fallback (repo promo/corpus not bundled in release zip)
+            float[] synthA = BuildSyntheticFormantSpeech(16000 * 4, f0Hz: 105.0, formants: [450.0, 1100.0, 2400.0]);
+            float[] synthB = BuildSyntheticFormantSpeech(16000 * 4, f0Hz: 168.0, formants: [720.0, 1750.0, 2950.0]);
+            SpeakerVerificationProfile synthProf = embedder.BuildProfile(synthA);
+            float selfSim = ComputeCosineSimilarity(synthProf.FullEmbedding192, synthProf.FullEmbedding192);
+            if (!float.IsFinite(selfSim) || selfSim < 0.99f)
+            {
+                throw new InvalidDataException($"Invalid CAM++ self-similarity: {selfSim}");
+            }
+
+            SpeakerVerificationProfile synthBProf = embedder.BuildProfile(synthB);
+            float crossSim = ComputeCosineSimilarity(synthProf.FullEmbedding192, synthBProf.FullEmbedding192);
+            using var synthGate = new SpeakerVerificationGate(embedder, "SelfTest-SV-Synth");
+            synthGate.SetProfile(synthProf);
+            synthGate.IsEnabled = true;
+
+            Span<float> hop = stackalloc float[256];
+            for (int h = 0; h < 30; h++)
+            {
+                synthB.AsSpan(h * 256, 256).CopyTo(hop);
+                synthGate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+                Thread.Sleep(16);
+            }
+
+            if (!synthGate.IsGateSuppressing)
+            {
+                throw new InvalidOperationException($"Synthetic SV Gate did not suppress contrasting voice (crossSim={crossSim:F3}, lastScore={synthGate.LastSimilarityScore:F3}).");
+            }
+
+            VerifySvGateConcurrencyAndNoVadSilenceReset(synthGate, synthB);
+            log($"[PASS] CAM++ SV Gate initialized & verified in standalone mode (selfSim={selfSim:F3}, crossSim={crossSim:F3})");
+            return;
+        }
+
+        float[] maleAEnrollRaw = LoadMono16kWavForSelfTest(maleAEnrollWav);
+        float[] maleATestRaw = string.Equals(maleATestWav, maleAEnrollWav, StringComparison.OrdinalIgnoreCase)
+            ? maleAEnrollRaw
+            : LoadMono16kWavForSelfTest(maleATestWav);
+        float[] maleBRaw = LoadMono16kWavForSelfTest(maleBWav);
+        if (maleAEnrollRaw.Length < 48000 || maleATestRaw.Length < 48000 || maleBRaw.Length < 25600)
+        {
+            throw new InvalidDataException($"Corpus audio too short: A_enroll={maleAEnrollRaw.Length}, A_test={maleATestRaw.Length}, B={maleBRaw.Length}.");
+        }
+
+        // Enrollment uses first 5.0 s (80,000 samples) of Male A, or full clip if shorter.
+        int enrollLen = Math.Min(80000, maleAEnrollRaw.Length);
+        ReadOnlySpan<float> maleAEnroll = maleAEnrollRaw.AsSpan(0, enrollLen);
+
+        // Use unseen second half of target_clean.wav if long enough so Male A test is disjoint from enrollment.
+        float[] maleATestSource = maleATestRaw.Length > 16000 * 8
+            ? maleATestRaw.AsSpan(maleATestRaw.Length / 2).ToArray()
+            : maleATestRaw;
+        float[] maleATest = ExtractActiveSpeechClip(maleATestSource, targetSamples: 16000 * 2); // 2.0 s
+        float[] maleBCloseMic = ExtractActiveSpeechClip(maleBRaw, targetSamples: 16000 * 2); // 2.0 s
+        ApplyCloseMicProximityBoostInPlace(maleBCloseMic);
+
+        using var vox = new VoxLockOnnxBackend();
+        vox.Initialize(new AudioStageOptions(
+            AppContext.BaseDirectory,
+            manifest,
+            ComputeBackend.Cpu,
+            VoxLockModelVariant.Int8,
+            AutoLoadDefaultVoiceprint: false,
+            AllowOrtIntraOpSpinning: false));
+
+        if (!vox.EnrollVoiceprintFromSamples(maleAEnroll))
+        {
+            throw new InvalidOperationException("VoxLock.EnrollVoiceprintFromSamples(maleA) returned false.");
+        }
+
+        SpeakerVerificationProfile profile = embedder.BuildProfile(maleAEnroll);
+        if (!profile.HasPitchProfile)
+        {
+            throw new InvalidDataException("Expected Male A SV profile to contain a valid voiced pitch/cepstrum profile.");
+        }
+
+        int voxFrame = vox.FrameSizeSamples; // 512 (32 ms)
+        const int svHop = 256;               // 16 ms
+
+        // Helper to run VoxLock over a clip without gate (baseline raw VoxLock output).
+        float[] RunRawVox(float[] input, int numHops16ms)
+        {
+            vox.ResetState();
+            int totalSamples = numHops16ms * svHop;
+            float[] output = new float[totalSamples];
+            float[] voxIn = new float[voxFrame];
+            float[] voxOut = new float[voxFrame];
+            for (int off = 0; off < totalSamples; off += voxFrame)
+            {
+                for (int i = 0; i < voxFrame; i++)
+                {
+                    voxIn[i] = input[(off + i) % input.Length];
+                }
+                vox.ProcessFrame(voxIn, voxOut);
+                int outCopy = Math.Min(voxFrame, totalSamples - off);
+                Array.Copy(voxOut, 0, output, off, outCopy);
+            }
+            return output;
+        }
+
+        const int passHops = 50; // 800 ms of Male A
+        float[] rawMaleAOut = RunRawVox(maleATest, passHops);
+
+        const int cutHops = 90; // 1440 ms of close-mic Male B
+        float[] rawMaleBOut = RunRawVox(maleBCloseMic, cutHops);
+        double rawMaleBRms = ComputeTailRms(rawMaleBOut, skipSamples: svHop * 4);
+        if (rawMaleBRms < 0.001)
+        {
+            throw new InvalidDataException($"Expected raw VoxLock baseline to leak solo close-mic Male B (observed RMS={rawMaleBRms:F5}).");
+        }
+
+        using var gate = new SpeakerVerificationGate(embedder, "SelfTest-SV-Gate");
+        gate.SetProfile(profile);
+        gate.IsEnabled = true;
+
+        float[] gatedOut = new float[Math.Max(passHops, cutHops) * svHop];
+        float[] voxInBuf = new float[voxFrame];
+        float[] voxOutBuf = new float[voxFrame];
+
+        // Case 1: Male A pass-through with SV Gate active.
+        vox.ResetState();
+        gate.ResetStreamState();
+        Thread.Sleep(25);
+        for (int h = 0; h < passHops; h += voxFrame / svHop)
+        {
+            for (int i = 0; i < voxFrame; i++)
+            {
+                voxInBuf[i] = maleATest[((h * svHop) + i) % maleATest.Length];
+            }
+            vox.ProcessFrame(voxInBuf, voxOutBuf);
+            for (int s = 0; s < voxFrame / svHop && (h + s) < passHops; s++)
+            {
+                Span<float> sub = voxOutBuf.AsSpan(s * svHop, svHop);
+                gate.PushAndApplyGate(voxInBuf.AsSpan(s * svHop, svHop), sub, vadSpeechActive: true, out bool resetLstm);
+                if (resetLstm)
+                {
+                    vox.ResetRecurrentStateOnly();
+                }
+                sub.CopyTo(gatedOut.AsSpan((h + s) * svHop, svHop));
+                Thread.Sleep(16);
+            }
+        }
+        if (gate.IsGateSuppressing)
+        {
+            throw new InvalidOperationException($"Male A was falsely suppressed by SV Gate (score={gate.LastSimilarityScore:F3}).");
+        }
+        double rawMaleARms = ComputeTailRms(rawMaleAOut, skipSamples: svHop * 4);
+        double gatedMaleARms = ComputeTailRms(gatedOut.AsSpan(0, passHops * svHop), skipSamples: svHop * 4);
+        if (gatedMaleARms < rawMaleARms * 0.85)
+        {
+            throw new InvalidDataException($"Male A output unexpectedly attenuated by SV Gate: gated={gatedMaleARms:F5}, raw={rawMaleARms:F5}.");
+        }
+
+        // Brief VAD-gated silence reset between utterances (>= 3200 samples = 200 ms)
+        for (int s = 0; s < 14; s++)
+        {
+            gate.NotifySilenceHop(svHop);
+        }
+        vox.ResetRecurrentStateOnly();
+        Thread.Sleep(25);
+
+        // Case 2: Male B close-mic solo cutoff latency (<= 260 ms -> <= 16 hops of 16 ms) & steady-state attenuation (> 60 dB)
+        int cutoffHop = -1;
+        int falseRecoveryHops = 0;
+        for (int h = 0; h < cutHops; h += voxFrame / svHop)
+        {
+            for (int i = 0; i < voxFrame; i++)
+            {
+                voxInBuf[i] = maleBCloseMic[((h * svHop) + i) % maleBCloseMic.Length];
+            }
+            vox.ProcessFrame(voxInBuf, voxOutBuf);
+            for (int s = 0; s < voxFrame / svHop && (h + s) < cutHops; s++)
+            {
+                Span<float> sub = voxOutBuf.AsSpan(s * svHop, svHop);
+                gate.PushAndApplyGate(voxInBuf.AsSpan(s * svHop, svHop), sub, vadSpeechActive: true, out bool resetLstm);
+                if (resetLstm)
+                {
+                    vox.ResetRecurrentStateOnly();
+                }
+                sub.CopyTo(gatedOut.AsSpan((h + s) * svHop, svHop));
+                Thread.Sleep(16);
+                if (cutoffHop < 0 && gate.CurrentTargetGain <= 0.01f)
+                {
+                    cutoffHop = h + s;
+                }
+                else if (cutoffHop >= 0 && (h + s) > cutoffHop + 2 && !gate.IsGateSuppressing)
+                {
+                    falseRecoveryHops++;
+                }
+            }
+        }
+
+        if (cutoffHop < 0)
+        {
+            throw new InvalidOperationException($"SV Gate never muted solo close-mic Male B (targetGain={gate.CurrentTargetGain:F2}, lastScore={gate.LastSimilarityScore:F3}).");
+        }
+        if (falseRecoveryHops > 0)
+        {
+            throw new InvalidOperationException($"SV Gate suffered false recovery breathing during solo Male B ({falseRecoveryHops} hops, lastScore={gate.LastSimilarityScore:F3}).");
+        }
+        int cutoffMs = (cutoffHop + 1) * 16;
+        if (cutoffMs > 260)
+        {
+            throw new InvalidDataException($"Male B cutoff latency exceeded 260 ms SLA: cutoffMs={cutoffMs} ms (hop={cutoffHop}).");
+        }
+
+        // Wait past the 10 ms clickless release ramp (160 samples < 2 * svHop) before measuring steady-state suppression.
+        int tailStartSample = Math.Min((cutoffHop + 2) * svHop, cutHops * svHop - svHop * 10);
+        double gatedTailMaleBRms = ComputeTailRms(gatedOut.AsSpan(0, cutHops * svHop), skipSamples: tailStartSample);
+        double suppressionDb = 20.0 * Math.Log10((rawMaleBRms + 1e-12) / (gatedTailMaleBRms + 1e-12));
+        if (suppressionDb <= 60.0)
+        {
+            throw new InvalidDataException($"Male B steady-state suppression insufficient: {suppressionDb:F2} dB (expected > 60 dB, rawRms={rawMaleBRms:F5}, gatedTailRms={gatedTailMaleBRms:F6}).");
+        }
+
+        // Case 4 (anti-pop): brief VAD silence flicker (< 200 ms) while rejected must NOT reset _appliedGain to 1.0f.
+        for (int s = 0; s < 5; s++)
+        {
+            gate.NotifySilenceHop(svHop);
+        }
+        float[] popCheck = new float[svHop];
+        Array.Fill(popCheck, 0.25f);
+        gate.PushAndApplyGate(popCheck, popCheck, vadSpeechActive: true, out _);
+        float popPeak = 0f;
+        for (int i = 0; i < popCheck.Length; i++)
+        {
+            popPeak = MathF.Max(popPeak, MathF.Abs(popCheck[i]));
+        }
+        if (popPeak > 1e-6f)
+        {
+            throw new InvalidDataException($"Brief VAD flicker leaked audio pulse while muted (popPeak={popPeak:F5}).");
+        }
+
+        // Case 3: Immediate Male A takeover over rejected Male B (zero silence gap!) <= 320 ms recovery
+        const int takeoverHops = 50; // 800 ms
+        int recoveryHop = -1;
+        for (int h = 0; h < takeoverHops; h += voxFrame / svHop)
+        {
+            for (int i = 0; i < voxFrame; i++)
+            {
+                voxInBuf[i] = maleATest[((h * svHop) + i) % maleATest.Length];
+            }
+            vox.ProcessFrame(voxInBuf, voxOutBuf);
+            for (int s = 0; s < voxFrame / svHop && (h + s) < takeoverHops; s++)
+            {
+                Span<float> sub = voxOutBuf.AsSpan(s * svHop, svHop);
+                gate.PushAndApplyGate(voxInBuf.AsSpan(s * svHop, svHop), sub, vadSpeechActive: true, out bool resetLstm);
+                if (resetLstm)
+                {
+                    vox.ResetRecurrentStateOnly();
+                }
+                sub.CopyTo(gatedOut.AsSpan((h + s) * svHop, svHop));
+                Thread.Sleep(16);
+                if (recoveryHop < 0 && !gate.IsGateSuppressing)
+                {
+                    recoveryHop = h + s;
+                }
+            }
+        }
+
+        if (recoveryHop < 0)
+        {
+            throw new InvalidOperationException($"Male A failed to recover after Male B rejection (lastScore={gate.LastSimilarityScore:F3}).");
+        }
+        int recoveryMs = (recoveryHop + 1) * 16;
+        if (recoveryMs > 320)
+        {
+            throw new InvalidDataException($"Male A takeover recovery exceeded 320 ms SLA: recoveryMs={recoveryMs} ms (hop={recoveryHop}).");
+        }
+        double takeoverTailRms = ComputeTailRms(gatedOut.AsSpan(0, takeoverHops * svHop), skipSamples: Math.Min((recoveryHop + 3) * svHop, takeoverHops * svHop - svHop * 4));
+        if (takeoverTailRms < rawMaleARms * 0.45)
+        {
+            throw new InvalidDataException($"Male A takeover tail RMS did not recover adequately: {takeoverTailRms:F5} vs raw={rawMaleARms:F5}.");
+        }
+
+        // Case 5: Continuous 2-speaker overlap (promo/corpus/mix_16k.wav) must not false-reject Male A.
+        int mixRejectHops = 0;
+        double mixRetainRatio = 1.0;
+        string? mixWav = FindRepoAssetPath("promo", "corpus", "mix_16k.wav");
+        if (mixWav is not null)
+        {
+            float[] mixRaw = LoadMono16kWavForSelfTest(mixWav);
+            if (mixRaw.Length >= 16000 * 5)
+            {
+                const int mixHops = 250; // 4.0 s @ 16 ms hop
+                float[] mixSlice = mixRaw.AsSpan(16000 / 2, mixHops * svHop).ToArray();
+                float[] rawMixOut = RunRawVox(mixSlice, mixHops);
+                double rawMixRms = ComputeTailRms(rawMixOut, skipSamples: svHop * 4);
+                float[] gatedMixOut = new float[mixHops * svHop];
+
+                vox.ResetState();
+                gate.ResetStreamState();
+                Thread.Sleep(25);
+
+                for (int h = 0; h < mixHops; h += voxFrame / svHop)
+                {
+                    for (int i = 0; i < voxFrame; i++)
+                    {
+                        voxInBuf[i] = mixSlice[((h * svHop) + i) % mixSlice.Length];
+                    }
+                    vox.ProcessFrame(voxInBuf, voxOutBuf);
+                    for (int s = 0; s < voxFrame / svHop && (h + s) < mixHops; s++)
+                    {
+                        Span<float> sub = voxOutBuf.AsSpan(s * svHop, svHop);
+                        gate.PushAndApplyGate(voxInBuf.AsSpan(s * svHop, svHop), sub, vadSpeechActive: true, out bool resetLstm);
+                        if (resetLstm)
+                        {
+                            vox.ResetRecurrentStateOnly();
+                        }
+                        sub.CopyTo(gatedMixOut.AsSpan((h + s) * svHop, svHop));
+                        Thread.Sleep(8);
+                        if (gate.CurrentTargetGain <= 0.05f)
+                        {
+                            mixRejectHops++;
+                        }
+                    }
+                }
+
+                double gatedMixRms = ComputeTailRms(gatedMixOut, skipSamples: svHop * 4);
+                mixRetainRatio = rawMixRms > 1e-6 ? gatedMixRms / rawMixRms : 1.0;
+                if (mixRejectHops > 0)
+                {
+                    throw new InvalidOperationException($"Two-speaker overlap (mix_16k) triggered false hard rejection on {mixRejectHops} hops (lastScore={gate.LastSimilarityScore:F3}).");
+                }
+                if (mixRetainRatio < 0.85)
+                {
+                    throw new InvalidDataException($"Two-speaker overlap (mix_16k) RMS retention too low: {mixRetainRatio:F3} < 0.85.");
+                }
+            }
+        }
+
+        // Case 6: Verify forceRebuild=true rebuilds the SV profile cache without error.
+        SpeakerVerificationProfile rebuiltSv = embedder.LoadOrBuildProfileForWav(maleAEnrollWav, forceRebuild: true);
+        if (!rebuiltSv.HasPitchProfile)
+        {
+            throw new InvalidDataException("LoadOrBuildProfileForWav(forceRebuild: true) did not produce a valid pitch profile.");
+        }
+
+        // Case 7: Prolonged silence clamps without int overflow wrap-around.
+        for (int s = 0; s < 14; s++)
+        {
+            gate.NotifySilenceHop(svHop);
+        }
+        gate.NotifySilenceHop(int.MaxValue / 2);
+        gate.NotifySilenceHop(int.MaxValue / 2);
+        if (gate.IsGateSuppressing)
+        {
+            throw new InvalidOperationException("Gate unexpectedly remained suppressing after prolonged silence clamp check.");
+        }
+
+        // Case 8: Verify VAD-off silence auto-reset, smooth disable ramp, and _resetEpoch race safety.
+        VerifySvGateConcurrencyAndNoVadSilenceReset(gate, maleBCloseMic);
+
+        log($"[PASS] VoxLock CAM++ SV Gate verified (rawB_RMS={rawMaleBRms:F4}, cutoff={cutoffMs} ms, supp={suppressionDb:F1} dB, recovery={recoveryMs} ms, maleA_RMS={gatedMaleARms:F4}, mixRetain={mixRetainRatio:F3}, mixRejects={mixRejectHops}, falseRec={falseRecoveryHops})");
+    }
+
+    private static void VerifySvGateConcurrencyAndNoVadSilenceReset(
+        SpeakerVerificationGate gate,
+        ReadOnlySpan<float> contrastingVoice16k)
+    {
+        const int hopLen = 256;
+        Span<float> hop = stackalloc float[hopLen];
+
+        // A. Drive gate into full Stage 2 hard-rejected state (targetGain == 0.0) with vadSpeechActive=true
+        gate.IsEnabled = true;
+        gate.ResetStreamState();
+        Thread.Sleep(20);
+        for (int h = 0; h < 50 && gate.CurrentTargetGain > 0.01f; h++)
+        {
+            int srcOff = (h * hopLen) % Math.Max(hopLen, contrastingVoice16k.Length - hopLen);
+            contrastingVoice16k.Slice(srcOff, hopLen).CopyTo(hop);
+            gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+            Thread.Sleep(12);
+        }
+        if (gate.CurrentTargetGain > 0.01f)
+        {
+            throw new InvalidOperationException($"SV Gate did not reach hard rejection before smooth disable ramp check (targetGain={gate.CurrentTargetGain:F2}).");
+        }
+
+        // Ramp _appliedGain all the way down to 0.0 while suppressed
+        for (int h = 0; h < 4; h++)
+        {
+            hop.Fill(0.25f);
+            gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+        }
+
+        // B. Smooth disable ramp: IsEnabled = false must preserve NeedsGainRampToUnity and ramp smoothly from 0 without hard jump
+        gate.IsEnabled = false;
+        if (!gate.NeedsGainRampToUnity)
+        {
+            throw new InvalidOperationException("Disabling SV Gate while suppressing hard-jumped _appliedGain instead of preserving smooth ramp.");
+        }
+        hop.Fill(0.5f);
+        gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+        if (MathF.Abs(hop[0]) > 0.05f || MathF.Abs(hop[^1] - 0.5f) > 0.05f || gate.NeedsGainRampToUnity)
+        {
+            throw new InvalidOperationException($"Smooth disable ramp failed (first={hop[0]:F4}, last={hop[^1]:F4}, needsRamp={gate.NeedsGainRampToUnity}).");
+        }
+
+        // C. Re-enable, trigger hard rejection again, then feed digital silence with vadSpeechActive=true (no NotifySilenceHop!)
+        gate.IsEnabled = true;
+        gate.ResetStreamState();
+        Thread.Sleep(20);
+        for (int h = 0; h < 50 && gate.CurrentTargetGain > 0.01f; h++)
+        {
+            int srcOff = (h * hopLen) % Math.Max(hopLen, contrastingVoice16k.Length - hopLen);
+            contrastingVoice16k.Slice(srcOff, hopLen).CopyTo(hop);
+            gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+            Thread.Sleep(12);
+        }
+        if (gate.CurrentTargetGain > 0.01f)
+        {
+            throw new InvalidOperationException($"SV Gate failed to reach hard rejection before VAD-off silence auto-reset check (targetGain={gate.CurrentTargetGain:F2}).");
+        }
+
+        // Feed 320 ms (20 x 256 samples) of zeros with vadSpeechActive=true; worker must self-reset back to 1.0
+        for (int h = 0; h < 20; h++)
+        {
+            hop.Clear();
+            gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+        }
+        for (int w = 0; w < 40 && gate.IsGateSuppressing; w++)
+        {
+            Thread.Sleep(15);
+        }
+        if (gate.IsGateSuppressing || gate.CurrentTargetGain < 0.99f)
+        {
+            throw new InvalidOperationException($"VAD-off continuous silence did not reset SV Gate (suppressing={gate.IsGateSuppressing}, targetGain={gate.CurrentTargetGain:F2}).");
+        }
+
+        // D. _resetEpoch stale-inference race check: interleave rapid contrasting blocks with ResetStreamState()
+        for (int r = 0; r < 6; r++)
+        {
+            for (int h = 0; h < 18; h++)
+            {
+                int srcOff = (h * hopLen) % Math.Max(hopLen, contrastingVoice16k.Length - hopLen);
+                contrastingVoice16k.Slice(srcOff, hopLen).CopyTo(hop);
+                gate.PushAndApplyGate(hop, vadSpeechActive: true, out _);
+            }
+            Thread.Sleep(4);
+            gate.ResetStreamState();
+        }
+        Thread.Sleep(80);
+        if (gate.IsGateSuppressing || gate.CurrentTargetGain < 0.99f)
+        {
+            throw new InvalidOperationException($"Stale in-flight SV inference overwrote _targetGain after ResetStreamState (targetGain={gate.CurrentTargetGain:F2}).");
+        }
+    }
+
+    private static string? FindRepoAssetPath(params string[] relativeSegments)
+    {
+        string rel = Path.Combine(relativeSegments);
+        DirectoryInfo? dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; depth < 7 && dir is not null; depth++)
+        {
+            string candidate = Path.Combine(dir.FullName, rel);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+            dir = dir.Parent;
+        }
+        return null;
+    }
+
+    private static float[] LoadMono16kWavForSelfTest(string path)
+    {
+        using var reader = new AudioFileReader(path);
+        int srcRate = reader.WaveFormat.SampleRate;
+        int channels = reader.WaveFormat.Channels;
+        var chunk = new float[4096 * channels];
+        var monoList = new List<float>(32000);
+        while (true)
+        {
+            int read = reader.Read(chunk, 0, chunk.Length);
+            if (read <= 0)
+            {
+                break;
+            }
+            int frames = read / channels;
+            for (int f = 0; f < frames; f++)
+            {
+                float sum = 0f;
+                for (int c = 0; c < channels; c++)
+                {
+                    sum += chunk[f * channels + c];
+                }
+                monoList.Add(sum / channels);
+            }
+        }
+
+        float[] mono = monoList.ToArray();
+        if (srcRate == 16000)
+        {
+            return mono;
+        }
+
+        var resampler = new StreamingResampler(srcRate, 16000);
+        float[] dst = new float[resampler.GetMaxOutputSamples(mono.Length) + 64];
+        int written = resampler.Process(mono, dst);
+        return dst.AsSpan(0, written).ToArray();
+    }
+
+    private static float[] ExtractActiveSpeechClip(float[] mono16k, int targetSamples)
+    {
+        // Select loudest continuous active-speech region (reuses VoxLock's spike-resistant window selector).
+        return VoxLockOnnxBackend.SelectLoudestOrPadWindow(mono16k, targetSamples, 160, 16000);
+    }
+
+    private static void ApplyCloseMicProximityBoostInPlace(float[] samples)
+    {
+        // First-order low-shelf (< 250 Hz proximity boost) + normalize to -20 dBFS close-mic speech level (RMS=0.10).
+        float lp = 0f;
+        const float alpha = 0.093f; // ~250 Hz @ 16 kHz
+        for (int i = 0; i < samples.Length; i++)
+        {
+            lp += alpha * (samples[i] - lp);
+            samples[i] += 1.5f * lp;
+        }
+
+        double rms = ComputeTailRms(samples, 0);
+        if (rms > 1e-6)
+        {
+            float scale = (float)(0.16 / rms);
+            for (int i = 0; i < samples.Length; i++)
+            {
+                samples[i] = Math.Clamp(samples[i] * scale, -0.95f, 0.95f);
+            }
+        }
+    }
+
+    private static float[] BuildSyntheticFormantSpeech(int length, double f0Hz, double[] formants)
+    {
+        float[] buf = new float[length];
+        for (int i = 0; i < length; i++)
+        {
+            double t = i / 16000.0;
+            double v = 0.0;
+            for (int k = 1; k <= 14; k++)
+            {
+                double f = k * f0Hz;
+                double w = 0.0;
+                foreach (double fc in formants)
+                {
+                    double diff = (f - fc) / 140.0;
+                    w += 1.0 / (1.0 + diff * diff);
+                }
+                v += (w / k) * Math.Sin(2.0 * Math.PI * f * t);
+            }
+            buf[i] = (float)(0.22 * v);
+        }
+        return buf;
+    }
+
+    private static float ComputeCosineSimilarity(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+    {
+        int len = Math.Min(a.Length, b.Length);
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 0; i < len; i++)
+        {
+            dot += a[i] * b[i];
+            na += a[i] * a[i];
+            nb += b[i] * b[i];
+        }
+        double denom = Math.Sqrt(na * nb);
+        return denom > 1e-12 ? (float)(dot / denom) : 0f;
+    }
+
     private static void FillSineWave(Span<float> dst, int packetSamples)
     {
         for (int i = 0; i < packetSamples; i++)
@@ -2173,6 +2766,7 @@ public static class SelfTestRunner
         }
 
         targets.AddRange(Directory.EnumerateFiles(appData, "voiceprint_cache_*.bin", SearchOption.TopDirectoryOnly));
+        targets.AddRange(Directory.EnumerateFiles(appData, "sv_cache_*.bin", SearchOption.TopDirectoryOnly));
         if (targets.Count == 0)
         {
             return backedUp;
@@ -2203,6 +2797,11 @@ public static class SelfTestRunner
             foreach (string cacheFile in Directory.EnumerateFiles(appData, "voiceprint_cache_*.bin", SearchOption.TopDirectoryOnly))
             {
                 TryDeleteFile(cacheFile);
+            }
+
+            foreach (string svCacheFile in Directory.EnumerateFiles(appData, "sv_cache_*.bin", SearchOption.TopDirectoryOnly))
+            {
+                TryDeleteFile(svCacheFile);
             }
         }
 

@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-11-13T04:54:01.364727+00:00",
+  "generated_at_utc": "2026-12-01T14:03:28.529671+00:00",
   "python_executable": "C:\\Python313\\python.exe",
   "python_version": "3.13.4",
   "onnxruntime_version": "1.31.1",
@@ -8,6 +8,279 @@
     "CPUExecutionProvider"
   ],
   "models": [
+    {
+      "path": "Assets/Models/campplus/campplus_zh_en.onnx",
+      "filename": "campplus_zh_en.onnx",
+      "size_bytes": 28281165,
+      "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+      "source": {
+        "source_repo": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models",
+        "download_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+      },
+      "onnx_protobuf": {
+        "available": true,
+        "onnx_version": "1.14.0",
+        "ir_version": 7,
+        "producer_name": "pytorch",
+        "producer_version": "2.14.1",
+        "model_version": 0,
+        "opsets": [
+          {
+            "domain": "ai.onnx",
+            "version": 13
+          }
+        ],
+        "metadata_props": {
+          "framework": "3d-speaker",
+          "language": "Chinese-English",
+          "url": "https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary",
+          "comment": "This model is from iic/speech_campplus_sv_zh_en_16k-common_advanced",
+          "sample_rate": "16000",
+          "output_dim": "192",
+          "normalize_samples": "1",
+          "feature_normalize_type": "global-mean"
+        },
+        "inputs": [
+          {
+            "name": "x",
+            "elem_type": "FLOAT",
+            "shape": [
+              "N",
+              "T",
+              80
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "name": "embedding",
+            "elem_type": "FLOAT",
+            "shape": [
+              "BatchNormalizationembedding_dim_0",
+              192
+            ]
+          }
+        ],
+        "node_count": 3102
+      },
+      "audio_params": {
+        "sample_rate": 16000,
+        "fbank_win_length_samples": 400,
+        "fbank_hop_length_samples": 160,
+        "fbank_num_mel_bins": 80,
+        "stft_n_fft": 512,
+        "domain": "kaldi_fbank_cmn_float32"
+      },
+      "ort_cpu": {
+        "ort_version": "1.31.1",
+        "requested_providers": [
+          "CPUExecutionProvider"
+        ],
+        "session_ok": true,
+        "active_providers": [
+          "CPUExecutionProvider"
+        ],
+        "model_meta": {
+          "producer_name": "pytorch",
+          "graph_name": "main_graph",
+          "domain": "",
+          "description": "",
+          "graph_description": "",
+          "version": 9223372036854775807,
+          "custom_metadata_map": {
+            "framework": "3d-speaker",
+            "language": "Chinese-English",
+            "url": "https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary",
+            "comment": "This model is from iic/speech_campplus_sv_zh_en_16k-common_advanced",
+            "feature_normalize_type": "global-mean",
+            "sample_rate": "16000",
+            "output_dim": "192",
+            "normalize_samples": "1"
+          }
+        },
+        "inputs": [
+          {
+            "name": "x",
+            "type": "tensor(float)",
+            "shape": [
+              "N",
+              "T",
+              80
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "name": "embedding",
+            "type": "tensor(float)",
+            "shape": [
+              "BatchNormalizationembedding_dim_0",
+              192
+            ]
+          }
+        ],
+        "dummy_input_shapes": {
+          "x": {
+            "shape": [
+              1,
+              98,
+              80
+            ],
+            "dtype": "float32"
+          }
+        },
+        "inference_ok": true,
+        "dummy_output_shapes": {
+          "embedding": {
+            "shape": [
+              1,
+              192
+            ],
+            "dtype": "float32"
+          }
+        }
+      },
+      "ort_cuda": {
+        "ort_version": "1.15.1",
+        "requested_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "session_ok": true,
+        "active_providers": [
+          "CUDAExecutionProvider",
+          "CPUExecutionProvider"
+        ],
+        "model_meta": {
+          "producer_name": "pytorch",
+          "graph_name": "main_graph",
+          "domain": "",
+          "description": "",
+          "graph_description": "",
+          "version": 9223372036854775807,
+          "custom_metadata_map": {
+            "framework": "3d-speaker",
+            "language": "Chinese-English",
+            "url": "https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary",
+            "comment": "This model is from iic/speech_campplus_sv_zh_en_16k-common_advanced",
+            "feature_normalize_type": "global-mean",
+            "sample_rate": "16000",
+            "output_dim": "192",
+            "normalize_samples": "1"
+          }
+        },
+        "inputs": [
+          {
+            "name": "x",
+            "type": "tensor(float)",
+            "shape": [
+              "N",
+              "T",
+              80
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "name": "embedding",
+            "type": "tensor(float)",
+            "shape": [
+              "BatchNormalizationembedding_dim_0",
+              192
+            ]
+          }
+        ],
+        "dummy_input_shapes": {
+          "x": {
+            "shape": [
+              1,
+              98,
+              80
+            ],
+            "dtype": "float32"
+          }
+        },
+        "inference_ok": true,
+        "dummy_output_shapes": {
+          "embedding": {
+            "shape": [
+              1,
+              192
+            ],
+            "dtype": "float32"
+          }
+        }
+      },
+      "ort_secondary_cpu": {
+        "ort_version": "1.15.1",
+        "requested_providers": [
+          "CPUExecutionProvider"
+        ],
+        "session_ok": true,
+        "active_providers": [
+          "CPUExecutionProvider"
+        ],
+        "model_meta": {
+          "producer_name": "pytorch",
+          "graph_name": "main_graph",
+          "domain": "",
+          "description": "",
+          "graph_description": "",
+          "version": 9223372036854775807,
+          "custom_metadata_map": {
+            "framework": "3d-speaker",
+            "language": "Chinese-English",
+            "url": "https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced/summary",
+            "comment": "This model is from iic/speech_campplus_sv_zh_en_16k-common_advanced",
+            "feature_normalize_type": "global-mean",
+            "sample_rate": "16000",
+            "output_dim": "192",
+            "normalize_samples": "1"
+          }
+        },
+        "inputs": [
+          {
+            "name": "x",
+            "type": "tensor(float)",
+            "shape": [
+              "N",
+              "T",
+              80
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "name": "embedding",
+            "type": "tensor(float)",
+            "shape": [
+              "BatchNormalizationembedding_dim_0",
+              192
+            ]
+          }
+        ],
+        "dummy_input_shapes": {
+          "x": {
+            "shape": [
+              1,
+              98,
+              80
+            ],
+            "dtype": "float32"
+          }
+        },
+        "inference_ok": true,
+        "dummy_output_shapes": {
+          "embedding": {
+            "shape": [
+              1,
+              192
+            ],
+            "dtype": "float32"
+          }
+        }
+      }
+    },
     {
       "path": "Assets/Models/gtcrn/gtcrn_simple.onnx",
       "filename": "gtcrn_simple.onnx",

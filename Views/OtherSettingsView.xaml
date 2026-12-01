@@ -311,6 +311,29 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                            <TextBlock Text="3D-Speaker CAM++ (modelscope/3D-Speaker)"
+                                       FontSize="12.5"
+                                       FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}" />
+                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=AboutCampPlusDesc}"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Command="{Binding OpenExternalUrlCommand}"
+                                CommandParameter="https://github.com/modelscope/3D-Speaker"
+                                ToolTip="https://github.com/modelscope/3D-Speaker"
+                                Padding="9,4"
+                                VerticalAlignment="Center">
+                            <TextBlock FontFamily="{DynamicResource SymbolThemeFontFamily}" Text="&#xE8A7;" FontSize="12" />
+                        </Button>
+                    </Grid>
+
+                    <Grid Margin="2,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
                             <TextBlock Text="Microsoft.ML.OnnxRuntime.Gpu (v1.17.1)"
                                        FontSize="12.5"
                                        FontWeight="{Binding Source={x:Static loc:AppStrings.Current}, Path=StrongFontWeight}" />

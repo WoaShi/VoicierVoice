@@ -167,6 +167,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanSelectVoxLockVariant))]
     [NotifyPropertyChangedFor(nameof(CanSwitchComputeControls))]
     [NotifyPropertyChangedFor(nameof(CanToggleLowLatency))]
+    [NotifyPropertyChangedFor(nameof(CanToggleSvGate))]
     [NotifyCanExecuteChangedFor(nameof(RebuildCacheCommand))]
     [NotifyCanExecuteChangedFor(nameof(PlaySampleCommand))]
     private bool _isBusy;
@@ -264,6 +265,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _voxLockLowLatencyMode;
 
+    [ObservableProperty]
+    private bool _voxLockSvGateEnabled = true;
+
     // Compute & Core Affinity
     [ObservableProperty]
     private ComputeBackend _selectedComputeBackend = ComputeBackend.Cpu;
@@ -347,6 +351,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool CanSelectVoxLockVariant => VoxLockEnabled && !IsCudaBackendSelected && !IsBusy;
     public bool CanSwitchComputeControls => !IsBusy;
     public bool CanToggleLowLatency => VoxLockEnabled && !IsBusy;
+    public bool CanToggleSvGate => VoxLockEnabled && !IsBusy;
     public string? VoxLockVariantLockTooltip => IsCudaBackendSelected ? AppStrings.Current.VoxLockGpuLockedTooltip : null;
 
     private void BeginBusy()
@@ -604,6 +609,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(CanSelectVoxLockVariant));
         OnPropertyChanged(nameof(CanToggleLowLatency));
+        OnPropertyChanged(nameof(CanToggleSvGate));
 
         if (_isHydrating)
         {
@@ -646,6 +652,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         _ = SwitchComputeOrVariantAsync(null, null, value);
+    }
+
+    partial void OnVoxLockSvGateEnabledChanged(bool value)
+    {
+        if (_isHydrating)
+        {
+            return;
+        }
+
+        PushStageFlagsToController();
     }
 
     partial void OnIsCpuBackendSelectedChanged(bool value)
@@ -1377,7 +1393,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             VadEnabled,
             (float)Math.Clamp(VadThreshold, 0.05, 0.95),
             GtcrnEnabled,
-            VoxLockEnabled);
+            VoxLockEnabled,
+            VoxLockSvGateEnabled);
     }
 
     private void HydrateFromSettingsAndTopology()
@@ -1397,6 +1414,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ? settings.VoxLockVariant
                 : VoxLockModelVariant.Int8;
             VoxLockLowLatencyMode = settings.VoxLockLowLatencyMode;
+            VoxLockSvGateEnabled = settings.VoxLockSvGateEnabled;
 
             SelectedComputeBackend = settings.ComputeBackend;
             IsCpuBackendSelected = settings.ComputeBackend == ComputeBackend.Cpu;

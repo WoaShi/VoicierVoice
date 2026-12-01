@@ -576,6 +576,26 @@
                               Style="{StaticResource FluentToggleSwitchStyle}"
                               IsChecked="{Binding VoxLockLowLatencyMode, Mode=TwoWay}" />
                 </Grid>
+
+                <Grid Margin="0,10,0,0" IsEnabled="{Binding CanToggleSvGate}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,14,0">
+                        <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoxLockSvGateLabel}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,5,0" />
+                        <controls:InfoHintBadge HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoxLockSvGateHint}" />
+                    </StackPanel>
+
+                    <CheckBox Grid.Column="1"
+                              Style="{StaticResource FluentToggleSwitchStyle}"
+                              IsChecked="{Binding VoxLockSvGateEnabled, Mode=TwoWay}" />
+                </Grid>
             </StackPanel>
         </Border>
 

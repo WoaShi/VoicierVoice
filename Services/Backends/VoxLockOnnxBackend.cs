@@ -749,6 +749,24 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         }
     }
 
+    /// <summary>
+    /// Clears only the 6-layer recurrent LSTM state (h, c) without zeroing STFT/OLA streaming buffers,
+    /// allowing clickless state clearing when the speaker verification gate rejects a non-target speaker.
+    /// </summary>
+    public void ResetRecurrentStateOnly()
+    {
+        lock (_inferenceLock)
+        {
+            if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded) ||
+                _chunkSessionResult is null)
+            {
+                return;
+            }
+
+            ResetRecurrentStateCoreLocked();
+        }
+    }
+
     private void ResetStateCoreLocked()
     {
         Array.Clear(_inBuf);

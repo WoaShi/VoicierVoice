@@ -54,6 +54,12 @@ HTTP_MODELS = [
         "dest": MODELS_DIR / "gtcrn" / "gtcrn_simple.onnx",
         "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speech-enhancement-models",
     },
+    {
+        "id": "campplus_zh_en",
+        "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+        "dest": MODELS_DIR / "campplus" / "campplus_zh_en.onnx",
+        "source": "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models",
+    },
 ]
 
 # Optional fallback python that has `onnx` + `onnxruntime-gpu` installed locally (override via env var).
@@ -246,6 +252,12 @@ def make_dummy_inputs(model_key: str, inputs_meta: list[dict[str, Any]]) -> dict
             feeds[inp["name"]] = np.zeros(tuple(resolved), dtype=dt)
         return feeds
 
+    if "campplus" in model_key:
+        for inp in inputs_meta:
+            dt = ort_type_to_numpy(inp["type"])
+            feeds[inp["name"]] = np.zeros((1, 98, 80), dtype=dt)
+        return feeds
+
     for inp in inputs_meta:
         dt = ort_type_to_numpy(inp["type"])
         resolved = [d if isinstance(d, int) and d > 0 else 1 for d in inp["shape"]]
@@ -369,6 +381,15 @@ def known_audio_params(rel_path: str, custom_meta: dict[str, str]) -> dict[str, 
             "window_type": "hann_periodic_squared_ola",
             "output_gain_multiplier": -0.5,
             "domain": "time_domain_pcm_float32",
+        }
+    if "campplus" in p:
+        return {
+            "sample_rate": 16000,
+            "fbank_win_length_samples": 400,
+            "fbank_hop_length_samples": 160,
+            "fbank_num_mel_bins": 80,
+            "stft_n_fft": 512,
+            "domain": "kaldi_fbank_cmn_float32",
         }
     return {}
 

@@ -997,7 +997,9 @@ public sealed class VoiceCommService : IDisposable
                     AppContext.BaseDirectory,
                     () => _mainController.Settings.ComputeBackend,
                     () => _mainController.Settings.VoxLockVariant,
-                    platform: session.Platform);
+                    platform: session.Platform,
+                    sharedSvEmbedder: _mainController.SharedSvEmbedder,
+                    svGateEnabledResolver: () => _mainController.Settings.VoxLockSvGateEnabled);
                 created.VoiceprintStateChanged += OnTrackVoiceprintStateChanged;
                 try
                 {

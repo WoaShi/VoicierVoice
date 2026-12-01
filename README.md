@@ -20,7 +20,7 @@
 ### 特性
 - **麦克风降噪管线**：按 16 kHz 单声道处理音频流，串联以下三个阶段：
   1. **Silero VAD**：实时语音活动检测（32 ms / 512 采样点），低于阈值时进入静音休眠并旁路下游推理。
-  2. **VoxLock**：依据本地 5 秒参考声纹直接从原始频谱提取目标人声，支持 `INT8`、`INT8 Full`、`FP16` 三种模型变体，并提供标准 32 ms 与低延迟 16 ms 分块模式（CUDA GPU 模式固定使用 `FP16`）。
+  2. **VoxLock**：依据本地 5 秒参考声纹直接从原始频谱提取目标人声，支持 `INT8`、`INT8 Full`、`FP16` 三种模型变体，并提供标准 32 ms 与低延迟 16 ms 分块模式（CUDA GPU 模式固定使用 `FP16`）；可选启用异步 **CAM++ 说话人声纹门禁 (SV Gate)**（0 ms 额外音频延迟），用于抑制安静环境非目标贴麦独白。
   3. **GTCRN**：流式语音增强模型（16 ms / 256 采样点），在声纹提取后进一步抑制残余稳态背景噪声。
 - **语音通讯降噪（VoiceComm）**：通过浏览器 Tampermonkey 桥接脚本与本地 WebSocket 独立捕获网页语音频道中远端成员的音轨，支持逐人开关 Silero VAD / GTCRN / VoxLock、调节音量与静音，以及按平台与成员 ID 本地隔离录制、试听和删除 5 秒声纹，并支持立体声及 5.1 / 7.1 多声道混音输出至物理耳机或扬声器。当前已适配 Oopz，KOOK 与 Discord 网页版处于 Beta 状态。
 - **WASAPI 音频流**：采用事件驱动（120 ms，不可用时回退至 30 ms 轮询）WASAPI Capture 与 WASAPI Render（标准模式 32 ms / 38 ms 预缓冲，低延迟模式 24 ms / 26 ms 预缓冲），内置自适应抗混叠流式重采样器（支持 44.1 / 48 / 96 / 192 kHz 输入与最高 384 kHz 输出）、平滑淡入淡出过渡，并自动识别虚拟声卡端点与处理设备异常恢复。
@@ -37,6 +37,7 @@
 - **[VoxLock](https://github.com/arbazsiddiqui/voxlock)**：目标人声提取与声纹嵌入模型核心（模型文件来源：[`arbazsiddiqui/voxlock`](https://huggingface.co/arbazsiddiqui/voxlock)，包含 `enroll.onnx`、`enroll_fp16.onnx`、`chunk_int8.onnx`、`chunk_int8_full.onnx`、`chunk_fp16.onnx`）。引用论文：Siddiqui, A. (2026). *VoxLock: Target-Speaker Extraction for Voice Agents Without an Enrollment Step*. arXiv preprint. <https://arxiv.org/abs/2610.40727>（详见 [CITATION.cff](CITATION.cff)）。
 - **[Silero VAD](https://github.com/snakers4/silero-vad)**：语音活动检测模型（`silero_vad.onnx`）。
 - **[GTCRN](https://github.com/Xiaobin-Rong/gtcrn)** / **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)**：流式语音增强模型（`gtcrn_simple.onnx`）。
+- **[3D-Speaker CAM++](https://github.com/modelscope/3D-Speaker)**：异步说话人声纹核验门禁模型（`campplus_zh_en.onnx`）。
 
 ### 2. 运行时与开源库
 | 组件 / NuGet 包 | 版本 | 用途 | 仓库地址 |

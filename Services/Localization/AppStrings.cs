@@ -223,6 +223,10 @@ public sealed class AppStrings : ObservableObject
     public string VoxLockLowLatencyHint => L(
         "将 VoxLock 分块从 32 ms 缩减至 16 ms（总延迟再降 ~24 ms）；CPU 模式自动调度至高性能 P 核，CUDA 模式同步启用低延迟缓冲。",
         "Halves VoxLock chunks from 32 ms to 16 ms (~24 ms lower total latency); CPU mode schedules on P-cores and CUDA mode uses low-latency buffering.");
+    public string VoxLockSvGateLabel => L("说话人声纹门禁 (SV Gate)", "Speaker Verification Gate (SV Gate)");
+    public string VoxLockSvGateHint => L(
+        "在 VoxLock 后异步运行超轻量 CAM++ 声纹核验门禁（0 ms 额外音频延迟）。当非目标人声在安静环境贴麦独白导致 VoxLock 放行时，约 200 ms 内自动衰减静音；目标说话人接管时快速恢复放行。",
+        "Runs an asynchronous ultra-lightweight CAM++ speaker verification gate after VoxLock (0 ms extra audio latency). Suppresses non-target solo close-mic speech within ~200 ms while recovering rapidly when the target speaker takes over.");
 
     // Voiceprint Tab
     public string VoiceprintCardTitle => L("声纹", "Voiceprint");
@@ -355,6 +359,9 @@ public sealed class AppStrings : ObservableObject
     public string AboutGtcrnDesc => L(
         "超轻量级流式语音增强后置降噪",
         "Ultra-lightweight streaming speech enhancement denoiser");
+    public string AboutCampPlusDesc => L(
+        "异步说话人声纹核验门禁模型 (CAM++ 192 维嵌入)",
+        "Asynchronous speaker verification gate model (CAM++ 192-d embedding)");
     public string AboutOrtDesc => L(
         "CPU 与 NVIDIA CUDA 神经网络推理引擎",
         "CPU & NVIDIA CUDA ONNX neural inference runtime");

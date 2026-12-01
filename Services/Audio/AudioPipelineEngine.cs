@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using VoiceLockStudio.Models;
+using VoiceLockStudio.Services.Backends;
 using VoiceLockStudio.Services.System;
 
 namespace VoiceLockStudio.Services.Audio;
@@ -45,6 +46,7 @@ public sealed class AudioPipelineEngine : IDisposable
     private int _preVadGtcrnInitInFlight;
     private long _preVadGtcrnRetryAfterTick;
     private IVoiceIsolatorBackend? _voxLockBackend;
+    private volatile SpeakerVerificationGate? _svGate;
 
     // Pre-allocated hot-path buffers & resamplers
     private readonly AudioRingBuffer _inputRing16k = new(16384);
@@ -88,6 +90,7 @@ public sealed class AudioPipelineEngine : IDisposable
     private volatile float _vadThreshold = 0.5f;
     private volatile bool _gtcrnEnabled = true;
     private volatile bool _voxLockEnabled = true;
+    private volatile bool _voxLockSvGateEnabled = true;
     private volatile bool _monitorLoopbackEnabled;
     private volatile bool _autoAffinityEnabled = true;
     private long _selectedCoreMask;
@@ -131,12 +134,13 @@ public sealed class AudioPipelineEngine : IDisposable
         IAudioFilterStage? vadStage = null,
         IAudioFilterStage? gtcrnStage = null,
         IVoiceIsolatorBackend? voxLockBackend = null,
-        Func<IAudioFilterStage?>? preVadGtcrnFactory = null)
+        Func<IAudioFilterStage?>? preVadGtcrnFactory = null,
+        SpeakerVerificationGate? svGate = null)
     {
         _deviceService = deviceService ?? new AudioDeviceService();
         _affinityManager = affinityManager ?? new CpuAffinityManager();
         _preVadGtcrnFactory = preVadGtcrnFactory;
-        SetStages(vadStage, gtcrnStage, voxLockBackend);
+        SetStages(vadStage, gtcrnStage, voxLockBackend, svGate);
     }
 
     public bool IsRunning => _isRunning;
@@ -152,7 +156,8 @@ public sealed class AudioPipelineEngine : IDisposable
     public void SetStages(
         IAudioFilterStage? vadStage,
         IAudioFilterStage? gtcrnStage,
-        IVoiceIsolatorBackend? voxLockBackend)
+        IVoiceIsolatorBackend? voxLockBackend,
+        SpeakerVerificationGate? svGate = null)
     {
         lock (_lifecycleLock)
         {
@@ -165,6 +170,19 @@ public sealed class AudioPipelineEngine : IDisposable
             _vadProbabilityGetter = BindProbabilityGetter(vadStage);
             _gtcrnStage = gtcrnStage;
             _voxLockBackend = voxLockBackend;
+            if (svGate is not null)
+            {
+                _svGate = svGate;
+            }
+        }
+    }
+
+    public void SetSpeakerVerificationGate(SpeakerVerificationGate? svGate)
+    {
+        _svGate = svGate;
+        if (svGate is not null)
+        {
+            svGate.IsEnabled = _voxLockSvGateEnabled;
         }
     }
 
@@ -179,6 +197,12 @@ public sealed class AudioPipelineEngine : IDisposable
         _vadThreshold = Math.Clamp(settings.VadThreshold, 0.01f, 0.99f);
         _gtcrnEnabled = settings.GtcrnEnabled;
         _voxLockEnabled = settings.VoxLockEnabled;
+        _voxLockSvGateEnabled = settings.VoxLockSvGateEnabled;
+        SpeakerVerificationGate? svGate = _svGate;
+        if (svGate is not null)
+        {
+            svGate.IsEnabled = _voxLockSvGateEnabled;
+        }
         ComputeBackend prevBackend = _activeComputeBackend;
         _activeComputeBackend = ResolveEffectiveComputeBackend(settings.ComputeBackend);
         if (prevBackend != _activeComputeBackend || string.IsNullOrWhiteSpace(_activeBackendDescription))
@@ -319,6 +343,7 @@ public sealed class AudioPipelineEngine : IDisposable
                 _gtcrnStage?.ResetState();
                 Volatile.Read(ref _preVadGtcrnStage)?.ResetState();
                 _voxLockBackend?.ResetState();
+                _svGate?.ResetStreamState();
 
                 _captureDevice = _deviceService.ResolveDevice(settings.SelectedInputDeviceId, DataFlow.Capture)
                     ?? throw new InvalidOperationException("No active WASAPI capture device available.");
@@ -935,6 +960,7 @@ public sealed class AudioPipelineEngine : IDisposable
                     {
                         prevVoxEnabled = voxEnabledNow;
                         _voxLockBackend?.ResetState();
+                        _svGate?.ResetStreamState();
                         voxBuffersClean = true;
                         voxLstmClean = true;
                     }
@@ -1085,6 +1111,7 @@ public sealed class AudioPipelineEngine : IDisposable
                     // Downstream cascade: Silero Gate -> VoxLock (16 ms or 32 ms chunk) -> GTCRN (256 hop)
                     if (vadEnabled && !vadSpeechActive)
                     {
+                        _svGate?.NotifySilenceHop(HopSizeSamples);
                         overloadBypassHopsRemaining = 0;
                         overloadRecoveryCrossfadePending = false;
                         consecutiveOverbudgetChunks = 0;
@@ -1261,6 +1288,7 @@ public sealed class AudioPipelineEngine : IDisposable
                                 _heldRawHop256,
                                 ticksToMs,
                                 effectiveVoxActive,
+                                overloadBypassActive,
                                 voxFrameSize,
                                 skipGtcrn: !effectiveVoxActive && heldHopPreDenoised,
                                 ref voxStagingCount,
@@ -1282,6 +1310,7 @@ public sealed class AudioPipelineEngine : IDisposable
                             _hopInput256,
                             ticksToMs,
                             effectiveVoxActive,
+                            overloadBypassActive,
                             voxFrameSize,
                             skipGtcrn: !effectiveVoxActive && hopPreDenoised,
                             ref voxStagingCount,
@@ -1412,15 +1441,27 @@ public sealed class AudioPipelineEngine : IDisposable
                                             }
 
                                             int stagedHops = voxStagingCount / HopSizeSamples;
+                                            SpeakerVerificationGate? flushSvGate = _svGate;
+                                            bool applyFlushSvGate = flushSvGate is not null &&
+                                                ((_voxLockSvGateEnabled && flushSvGate is { IsEnabled: true, HasProfile: true }) ||
+                                                 flushSvGate.NeedsGainRampToUnity);
                                             for (int s = 0; s < stagedHops; s++)
                                             {
                                                 Span<float> stagedSpan = _voxStagingIn.AsSpan(s * HopSizeSamples, HopSizeSamples);
+                                                if (applyFlushSvGate)
+                                                {
+                                                    stagedSpan.CopyTo(_hopOutput256);
+                                                }
                                                 if (gtcrnAvailable)
                                                 {
                                                     long tGtcrn = Stopwatch.GetTimestamp();
                                                     _gtcrnStage!.ProcessFrame(stagedSpan, stagedSpan);
                                                     gtcrnInfMs += (Stopwatch.GetTimestamp() - tGtcrn) * ticksToMs;
                                                     gtcrnStateClean = false;
+                                                }
+                                                if (applyFlushSvGate)
+                                                {
+                                                    flushSvGate!.PushAndApplyGate(_hopOutput256, stagedSpan, vadSpeechActive: true, out _);
                                                 }
                                                 if (s == 0)
                                                 {
@@ -1750,6 +1791,7 @@ public sealed class AudioPipelineEngine : IDisposable
         ReadOnlySpan<float> rawHopForHistory,
         double ticksToMs,
         bool voxActive,
+        bool overloadBypassActive,
         int voxFrameSize,
         bool skipGtcrn,
         ref int voxStagingCount,
@@ -1785,6 +1827,18 @@ public sealed class AudioPipelineEngine : IDisposable
                 _voxLockBackend!.ProcessFrame(_voxStagingIn.AsSpan(0, voxFrameSize), voxOutSpan);
                 voxLockInfMs += (Stopwatch.GetTimestamp() - t0) * ticksToMs;
                 voxRanThisHop = true;
+
+                SpeakerVerificationGate? svGate = _svGate;
+                if (svGate is not null &&
+                    ((_voxLockSvGateEnabled && svGate is { IsEnabled: true, HasProfile: true }) ||
+                     svGate.NeedsGainRampToUnity))
+                {
+                    svGate.PushAndApplyGate(_voxStagingIn.AsSpan(0, voxFrameSize), voxOutSpan, vadSpeechActive: true, out bool resetLstm);
+                    if (resetLstm && _voxLockBackend is VoxLockOnnxBackend voxConcrete)
+                    {
+                        voxConcrete.ResetRecurrentStateOnly();
+                    }
+                }
 
                 int remaining = voxStagingCount - voxFrameSize;
                 if (remaining > 0)
@@ -1824,6 +1878,13 @@ public sealed class AudioPipelineEngine : IDisposable
             }
 
             current.CopyTo(_hopOutput256);
+            SpeakerVerificationGate? bypassSvGate = _svGate;
+            if (overloadBypassActive && bypassSvGate is not null &&
+                ((_voxLockSvGateEnabled && bypassSvGate is { IsEnabled: true, HasProfile: true }) ||
+                 bypassSvGate.NeedsGainRampToUnity))
+            {
+                bypassSvGate.PushAndApplyGate(rawHopForHistory, _hopOutput256, vadSpeechActive: true, out _);
+            }
             Apply16kTransitionCrossfade(_hopOutput256);
             lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(_hopOutput256, out lastOutputPeak);
             WriteOutputToRings(_hopOutput256);
