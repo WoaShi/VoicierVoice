@@ -1,5 +1,6 @@
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using VoiceLockStudio.Models;
 
 namespace VoiceLockStudio.Services.Audio;
@@ -120,7 +121,31 @@ public static class VoiceprintStorage
     public static string GetCacheFilePath(string contentHashHex)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(contentHashHex);
-        return Path.Combine(AppDataDirectory, $"voiceprint_cache_{contentHashHex.ToLowerInvariant()}.bin");
+        string safeHex = SanitizeHashToken(contentHashHex);
+        return Path.Combine(AppDataDirectory, $"voiceprint_cache_{safeHex}.bin");
+    }
+
+    internal static string SanitizeHashToken(string token)
+    {
+        string trimmed = token.Trim();
+        if (trimmed.Length > 0 && trimmed.Length <= 128)
+        {
+            bool allHex = true;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                if (!char.IsAsciiHexDigit(trimmed[i]))
+                {
+                    allHex = false;
+                    break;
+                }
+            }
+            if (allHex)
+            {
+                return trimmed.ToLowerInvariant();
+            }
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(trimmed)));
     }
 
     public static string ComputeFileSha256Hex(string filePath)

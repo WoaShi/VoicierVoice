@@ -148,6 +148,7 @@ public sealed class AppSettings
 
             if (isDefaultPath && RewriteLegacyVoiceprintPath(loaded))
             {
+                loaded.ValidateAndNormalize();
                 try
                 {
                     loaded.Save(targetPath);
@@ -156,6 +157,10 @@ public sealed class AppSettings
                 {
                     // Best-effort persistence of migrated path.
                 }
+            }
+            else
+            {
+                loaded.ValidateAndNormalize();
             }
 
             return loaded;
@@ -226,6 +231,35 @@ public sealed class AppSettings
         }
     }
 
+    public void ValidateAndNormalize()
+    {
+        if (!Enum.IsDefined(VoxLockVariant))
+        {
+            VoxLockVariant = VoxLockModelVariant.Int8;
+        }
+        if (!Enum.IsDefined(ComputeBackend))
+        {
+            ComputeBackend = ComputeBackend.Cpu;
+        }
+        if (!Enum.IsDefined(Language))
+        {
+            Language = AppLanguage.ZhCn;
+        }
+        if (!Enum.IsDefined(ThemePreference))
+        {
+            ThemePreference = AppThemePreference.System;
+        }
+
+        VadThreshold = float.IsFinite(VadThreshold)
+            ? Math.Clamp(VadThreshold, 0.05f, 0.95f)
+            : 0.5f;
+
+        if (string.IsNullOrWhiteSpace(VoiceprintWavPath))
+        {
+            VoiceprintWavPath = GetDefaultVoiceprintWavPath();
+        }
+    }
+
     private static bool RewriteLegacyVoiceprintPath(AppSettings settings)
     {
         if (string.IsNullOrWhiteSpace(settings.VoiceprintWavPath))
@@ -246,10 +280,27 @@ public sealed class AppSettings
                 currentFullPath.StartsWith(legacyDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
                 string relative = Path.GetRelativePath(legacyDir, currentFullPath);
-                settings.VoiceprintWavPath = relative == "."
+                string candidateNewPath = relative == "."
                     ? GetDefaultVoiceprintWavPath()
                     : Path.Combine(newDir, relative);
-                return true;
+
+                if (File.Exists(candidateNewPath))
+                {
+                    settings.VoiceprintWavPath = candidateNewPath;
+                    return true;
+                }
+
+                if (File.Exists(currentFullPath))
+                {
+                    string? destDir = Path.GetDirectoryName(candidateNewPath);
+                    if (!string.IsNullOrEmpty(destDir))
+                    {
+                        Directory.CreateDirectory(destDir);
+                    }
+                    File.Copy(currentFullPath, candidateNewPath, overwrite: false);
+                    settings.VoiceprintWavPath = candidateNewPath;
+                    return true;
+                }
             }
         }
         catch
@@ -273,12 +324,33 @@ public sealed class AppSettings
 
         lock (SaveLock)
         {
-            string json = JsonSerializer.Serialize(this, SerializerOptions);
+            AppSettings snapshot = Clone();
+            snapshot.ValidateAndNormalize();
+            string json = JsonSerializer.Serialize(snapshot, SerializerOptions);
             string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
             try
             {
-                File.WriteAllText(tempPath, json);
-                File.Move(tempPath, targetPath, overwrite: true);
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs, new global::System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false), leaveOpen: true))
+                {
+                    writer.Write(json);
+                    writer.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
+
+                const int maxMoveAttempts = 3;
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, targetPath, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < maxMoveAttempts && ex is IOException or UnauthorizedAccessException)
+                    {
+                        Thread.Sleep(25 * attempt);
+                    }
+                }
             }
             catch
             {

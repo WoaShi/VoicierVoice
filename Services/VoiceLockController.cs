@@ -27,7 +27,7 @@ public sealed class VoiceLockController : IDisposable
     private readonly GtcrnDenoiserStage _gtcrnStage = new();
     private readonly VoxLockOnnxBackend _voxLockBackend = new();
     private readonly CampPlusEmbedder _svEmbedder = new();
-    private SpeakerVerificationGate? _svGate;
+    private volatile SpeakerVerificationGate? _svGate;
     private readonly AudioDeviceService _deviceService = new();
     private readonly CpuAffinityManager _affinityManager = new();
     private readonly VoiceprintRecorderService _recorderService;
@@ -38,8 +38,13 @@ public sealed class VoiceLockController : IDisposable
     private CancellationTokenSource? _idleUnloadCts;
     private CancellationTokenSource? _pendingSaveCts;
     private volatile bool _hasPendingDebouncedSave;
-    private bool _isInitialized;
+    private volatile bool _isInitialized;
     private volatile bool _disposed;
+    private volatile bool _allOrtTasksDrainedOnDispose = true;
+    private int _activeBackgroundOrtTasks;
+    private volatile string _activeProviderSummary = AppStrings.Current.FormatBackendBanner(ComputeBackend.Cpu);
+    private volatile string? _providerFallbackWarning;
+    private volatile bool _isCudaFallbackActive;
 
     public VoiceLockController(string? modelsRootDirectory = null)
     {
@@ -72,6 +77,7 @@ public sealed class VoiceLockController : IDisposable
     public CpuTopologyInfo CpuTopology => _affinityManager.GetTopology();
     public bool IsInitialized => _isInitialized;
     public bool IsPipelineRunning => _pipelineEngine.IsRunning;
+    public bool AllOrtTasksDrainedOnDispose => _allOrtTasksDrainedOnDispose;
     public bool IsRecording => _recorderService.IsRecording;
     public bool IsPlayingSample => _recorderService.IsPlaying;
     public TelemetrySnapshot LatestTelemetry => _pipelineEngine.LatestTelemetry;
@@ -79,9 +85,23 @@ public sealed class VoiceLockController : IDisposable
     public bool HasEnrolledVoiceprint => _voxLockBackend.HasEnrolledVoiceprint;
     public CampPlusEmbedder SharedSvEmbedder => _svEmbedder;
 
-    public string ActiveProviderSummary { get; private set; } = AppStrings.Current.FormatBackendBanner(ComputeBackend.Cpu);
-    public string? ProviderFallbackWarning { get; private set; }
-    public bool IsCudaFallbackActive { get; private set; }
+    public string ActiveProviderSummary
+    {
+        get => _activeProviderSummary;
+        private set => _activeProviderSummary = value;
+    }
+
+    public string? ProviderFallbackWarning
+    {
+        get => _providerFallbackWarning;
+        private set => _providerFallbackWarning = value;
+    }
+
+    public bool IsCudaFallbackActive
+    {
+        get => _isCudaFallbackActive;
+        private set => _isCudaFallbackActive = value;
+    }
 
     public string VadActiveProvider => _vadStage.ActiveProviderName;
     public string GtcrnActiveProvider => _gtcrnStage.ActiveProviderName;
@@ -131,7 +151,7 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
-            if (_isInitialized)
+            if (_disposed || _isInitialized)
             {
                 return;
             }
@@ -159,7 +179,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -181,6 +201,11 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             CancelScheduledIdleUnload();
             if (_pipelineEngine.IsRunning)
             {
@@ -208,7 +233,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -219,12 +244,20 @@ public sealed class VoiceLockController : IDisposable
             return;
         }
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using CancellationTokenSource linkedCts = CreateLinkedDisposeCts(cancellationToken);
+        CancellationToken effectiveToken = linkedCts.Token;
+
+        await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             if (_pipelineEngine.IsRunning)
             {
-                await Task.Run(() => _pipelineEngine.Stop(), cancellationToken).ConfigureAwait(false);
+                await Task.Run(() => _pipelineEngine.Stop(), effectiveToken).ConfigureAwait(false);
             }
 
             if (_settings.PipelineActive)
@@ -237,7 +270,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -265,6 +298,11 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             bool changed = !string.Equals(_settings.SelectedInputDeviceId, inputDeviceId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(_settings.SelectedOutputDeviceId, outputDeviceId, StringComparison.OrdinalIgnoreCase);
 
@@ -285,7 +323,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -298,60 +336,71 @@ public sealed class VoiceLockController : IDisposable
 
         _settings.MonitorLoopbackEnabled = enabled;
         ScheduleDebouncedSave();
-        if (_pipelineEngine.IsRunning)
+
+        bool shouldStartWorker = false;
+        bool applyDirectly = false;
+        lock (_monitorDispatchLock)
         {
-            bool shouldStartWorker = false;
-            lock (_monitorDispatchLock)
+            _monitorDesiredEnabled = enabled;
+            if (_monitorDispatchRunning)
             {
-                _monitorDesiredEnabled = enabled;
-                if (!_monitorDispatchRunning)
-                {
-                    _monitorDispatchRunning = true;
-                    shouldStartWorker = true;
-                }
+                // Let the in-flight worker converge to the latest _monitorDesiredEnabled even if pipeline just stopped.
+                return;
             }
 
-            if (shouldStartWorker)
+            if (_pipelineEngine.IsRunning)
             {
-                _ = Task.Run(() =>
-                {
-                    while (true)
-                    {
-                        bool target;
-                        lock (_monitorDispatchLock)
-                        {
-                            if (_disposed)
-                            {
-                                _monitorDispatchRunning = false;
-                                return;
-                            }
-                            target = _monitorDesiredEnabled;
-                        }
-
-                        try
-                        {
-                            _pipelineEngine.SetMonitorLoopback(target);
-                        }
-                        catch
-                        {
-                            // Best-effort monitor loopback toggle.
-                        }
-
-                        lock (_monitorDispatchLock)
-                        {
-                            if (_disposed || _monitorDesiredEnabled == target)
-                            {
-                                _monitorDispatchRunning = false;
-                                return;
-                            }
-                        }
-                    }
-                });
+                _monitorDispatchRunning = true;
+                shouldStartWorker = true;
+            }
+            else
+            {
+                applyDirectly = true;
             }
         }
-        else
+
+        if (applyDirectly)
         {
             _pipelineEngine.SetMonitorLoopback(enabled);
+            return;
+        }
+
+        if (shouldStartWorker)
+        {
+            _ = Task.Run(() =>
+            {
+                while (true)
+                {
+                    bool target;
+                    lock (_monitorDispatchLock)
+                    {
+                        if (_disposed)
+                        {
+                            _monitorDispatchRunning = false;
+                            return;
+                        }
+                        target = _monitorDesiredEnabled;
+                    }
+
+                    try
+                    {
+                        _pipelineEngine.SetMonitorLoopback(target);
+                    }
+                    catch
+                    {
+                        // Best-effort monitor loopback toggle.
+                    }
+
+                    lock (_monitorDispatchLock)
+                    {
+                        if (_disposed || _monitorDesiredEnabled == target)
+                        {
+                            _monitorDispatchRunning = false;
+                            return;
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -387,6 +436,7 @@ public sealed class VoiceLockController : IDisposable
                 CancelScheduledIdleUnload();
             }
 
+            Interlocked.Increment(ref _activeBackgroundOrtTasks);
             _ = Task.Run(async () =>
             {
                 bool acquired = false;
@@ -422,8 +472,9 @@ public sealed class VoiceLockController : IDisposable
                 {
                     if (acquired)
                     {
-                        try { _operationGate.Release(); } catch (ObjectDisposedException) { }
+                        ReleaseOperationGateSafe();
                     }
+                    Interlocked.Decrement(ref _activeBackgroundOrtTasks);
                 }
             }, CancellationToken.None);
         }
@@ -485,6 +536,11 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             ComputeBackend targetBackend = backend ?? _settings.ComputeBackend;
             VoxLockModelVariant targetVariant = variant ?? _settings.VoxLockVariant;
             if (targetBackend == ComputeBackend.Cuda && HasFp16Model())
@@ -505,10 +561,6 @@ public sealed class VoiceLockController : IDisposable
             VoxLockModelVariant previousVariant = _settings.VoxLockVariant;
             bool previousLowLatency = _settings.VoxLockLowLatencyMode;
 
-            _settings.ComputeBackend = targetBackend;
-            _settings.VoxLockVariant = targetVariant;
-            _settings.VoxLockLowLatencyMode = targetLowLatency;
-
             bool wasRunning = _pipelineEngine.IsRunning;
 
             try
@@ -522,7 +574,12 @@ public sealed class VoiceLockController : IDisposable
                     }
 
                     _manifest ??= ModelManifest.LoadDefault(_modelsRootDirectory);
-                    InitializeStagesLocked();
+                    InitializeStagesLocked(targetBackend, targetVariant, targetLowLatency);
+
+                    _settings.ComputeBackend = targetBackend;
+                    _settings.VoxLockVariant = targetVariant;
+                    _settings.VoxLockLowLatencyMode = targetLowLatency;
+
                     _pipelineEngine.SetStages(_vadStage, _gtcrnStage, _voxLockBackend);
                     _pipelineEngine.ApplySettings(_settings);
                     _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
@@ -531,9 +588,26 @@ public sealed class VoiceLockController : IDisposable
             }
             catch
             {
-                _settings.ComputeBackend = previousBackend;
-                _settings.VoxLockVariant = previousVariant;
-                _settings.VoxLockLowLatencyMode = previousLowLatency;
+                // Attempt rollback to previous working stages so a failed variant/backend switch never bricks the controller.
+                bool rolledBack = false;
+                if (!_disposed && _manifest is not null)
+                {
+                    try
+                    {
+                        InitializeStagesLocked(previousBackend, previousVariant, previousLowLatency);
+                        _pipelineEngine.SetStages(_vadStage, _gtcrnStage, _voxLockBackend);
+                        _pipelineEngine.ApplySettings(_settings);
+                        _pipelineEngine.SetActiveBackend(ResolveActiveComputeBackend(), ActiveProviderSummary);
+                        rolledBack = true;
+                    }
+                    catch
+                    {
+                        rolledBack = false;
+                    }
+                }
+
+                _isInitialized = rolledBack;
+                BackendStateChanged?.Invoke(this, EventArgs.Empty);
                 throw;
             }
 
@@ -562,7 +636,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -582,6 +656,11 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            if (_disposed)
+            {
+                return null;
+            }
+
             CancelScheduledIdleUnload();
             VoiceprintProfileInfo? profile = await EnsureVoiceprintMigratedCoreAsync(forceRebuild, effectiveToken)
                 .ConfigureAwait(false);
@@ -594,7 +673,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -618,6 +697,8 @@ public sealed class VoiceLockController : IDisposable
         await _operationGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             CancelScheduledIdleUnload();
             VoiceprintProfileInfo profile = await Task.Run(() =>
             {
@@ -638,7 +719,7 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGateSafe();
         }
     }
 
@@ -673,15 +754,21 @@ public sealed class VoiceLockController : IDisposable
         return null;
     }
 
-    private void InitializeStagesLocked()
+    private void InitializeStagesLocked(
+        ComputeBackend? backendOverride = null,
+        VoxLockModelVariant? variantOverride = null,
+        bool? lowLatencyOverride = null)
     {
         ModelManifest manifest = _manifest!;
+        ComputeBackend effectiveBackend = backendOverride ?? _settings.ComputeBackend;
+        VoxLockModelVariant effectiveVariant = variantOverride ?? _settings.VoxLockVariant;
+        bool effectiveLowLatency = lowLatencyOverride ?? _settings.VoxLockLowLatencyMode;
 
         ulong affinityMask;
         ushort affinityGroup;
         if (_settings.AutoAffinityEnabled || _settings.SelectedCoreMask == 0)
         {
-            bool preferPCores = _settings.ComputeBackend == ComputeBackend.Cpu && _settings.VoxLockLowLatencyMode;
+            bool preferPCores = effectiveBackend == ComputeBackend.Cpu && effectiveLowLatency;
             affinityMask = _affinityManager.GetRecommendedAudioWorkerMask(out affinityGroup, out _, preferPCores);
         }
         else
@@ -697,7 +784,7 @@ public sealed class VoiceLockController : IDisposable
             ModelsRootDirectory: _modelsRootDirectory,
             Manifest: manifest,
             Backend: ComputeBackend.Cpu,
-            VoxLockVariant: _settings.VoxLockVariant,
+            VoxLockVariant: effectiveVariant,
             VadThreshold: _settings.VadThreshold,
             CpuAffinityMask: affinityMask,
             ProcessorGroup: affinityGroup);
@@ -712,13 +799,13 @@ public sealed class VoiceLockController : IDisposable
             _gtcrnStage.Initialize(vadGtcrnOptions);
         }
 
-        int effectiveHopsPerChunk = _settings.VoxLockLowLatencyMode ? 2 : 4;
+        int effectiveHopsPerChunk = effectiveLowLatency ? 2 : 4;
 
         var voxLockOptions = new AudioStageOptions(
             ModelsRootDirectory: _modelsRootDirectory,
             Manifest: manifest,
-            Backend: _settings.ComputeBackend,
-            VoxLockVariant: _settings.VoxLockVariant,
+            Backend: effectiveBackend,
+            VoxLockVariant: effectiveVariant,
             VadThreshold: _settings.VadThreshold,
             CpuAffinityMask: affinityMask,
             ProcessorGroup: affinityGroup,
@@ -735,7 +822,7 @@ public sealed class VoiceLockController : IDisposable
             _svGate.IsEnabled = false;
         }
 
-        UpdateActiveProviderSummary();
+        UpdateActiveProviderSummary(effectiveBackend);
     }
 
     private void TryEnsureSvGateInitializedLocked()
@@ -752,11 +839,26 @@ public sealed class VoiceLockController : IDisposable
                 _svEmbedder.Initialize(_modelsRootDirectory, _manifest);
             }
 
+            if (_disposed)
+            {
+                return;
+            }
+
             if (_svEmbedder.IsInitialized)
             {
-                _svGate ??= new SpeakerVerificationGate(_svEmbedder, "VoicierVoice-Mic-SV-Gate", ThreadPriority.AboveNormal);
-                _svGate.IsEnabled = _settings.VoxLockSvGateEnabled;
-                _pipelineEngine.SetSpeakerVerificationGate(_svGate);
+                SpeakerVerificationGate? gate = _svGate;
+                if (gate is null)
+                {
+                    gate = new SpeakerVerificationGate(_svEmbedder, "VoicierVoice-Mic-SV-Gate", ThreadPriority.AboveNormal);
+                    if (_disposed)
+                    {
+                        gate.Dispose();
+                        return;
+                    }
+                    _svGate = gate;
+                }
+                gate.IsEnabled = _settings.VoxLockSvGateEnabled;
+                _pipelineEngine.SetSpeakerVerificationGate(gate);
             }
         }
         catch
@@ -772,9 +874,10 @@ public sealed class VoiceLockController : IDisposable
             : ComputeBackend.Cpu;
     }
 
-    private void UpdateActiveProviderSummary()
+    private void UpdateActiveProviderSummary(ComputeBackend? requestedBackendOverride = null)
     {
-        if (_settings.ComputeBackend == ComputeBackend.Cuda)
+        ComputeBackend requestedBackend = requestedBackendOverride ?? _settings.ComputeBackend;
+        if (requestedBackend == ComputeBackend.Cuda)
         {
             bool cudaActive = string.Equals(_voxLockBackend.ActiveProviderName, "CUDAExecutionProvider", StringComparison.OrdinalIgnoreCase);
             if (cudaActive && string.IsNullOrEmpty(_voxLockBackend.ProviderFallbackMessage))
@@ -809,7 +912,11 @@ public sealed class VoiceLockController : IDisposable
             return null;
         }
 
-        if (!forceRebuild && _voxLockBackend.HasEnrolledVoiceprint && _voxLockBackend.CurrentVoiceprint is not null)
+        if (!forceRebuild &&
+            _voxLockBackend.HasEnrolledVoiceprint &&
+            _voxLockBackend.CurrentVoiceprint is { } currentProfile &&
+            !string.IsNullOrWhiteSpace(currentProfile.SourceWavPath) &&
+            string.Equals(Path.GetFullPath(currentProfile.SourceWavPath), Path.GetFullPath(wavPath), StringComparison.OrdinalIgnoreCase))
         {
             if (_svGate is { HasProfile: false })
             {
@@ -819,18 +926,27 @@ public sealed class VoiceLockController : IDisposable
                     SyncSvProfileFromWav(wavPath);
                 }, cancellationToken).ConfigureAwait(false);
             }
-            return _voxLockBackend.CurrentVoiceprint;
+            return currentProfile;
         }
 
         return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
-            VoiceprintProfileInfo? profile = _voxLockBackend.LoadOrRebuildVoiceprintCache(wavPath, forceRebuild);
-            if (profile is not null)
+            try
             {
-                SyncSvProfileFromWav(profile.SourceWavPath, forceRebuild);
+                VoiceprintProfileInfo? profile = _voxLockBackend.LoadOrRebuildVoiceprintCache(wavPath, forceRebuild);
+                if (profile is not null)
+                {
+                    SyncSvProfileFromWav(profile.SourceWavPath, forceRebuild);
+                }
+                return profile;
             }
-            return profile;
+            catch (Exception ex) when (!forceRebuild && ex is not OperationCanceledException)
+            {
+                // Never brick startup or backend switch if a local voiceprint WAV is corrupted.
+                _svGate?.SetProfile(null);
+                return null;
+            }
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -947,7 +1063,7 @@ public sealed class VoiceLockController : IDisposable
                 }
                 finally
                 {
-                    _operationGate.Release();
+                    ReleaseOperationGateSafe();
                 }
             }
             catch (OperationCanceledException)
@@ -1066,6 +1182,20 @@ public sealed class VoiceLockController : IDisposable
         }
     }
 
+    private void ReleaseOperationGateSafe()
+    {
+        try
+        {
+            _operationGate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+    }
+
     public void Dispose()
     {
         lock (_disposeTokenLock)
@@ -1091,6 +1221,15 @@ public sealed class VoiceLockController : IDisposable
             // Proceed with best-effort teardown.
         }
 
+        // Wait briefly for any fire-and-forget UpdateStageFlags ORT task to unwind after _disposeCts cancellation.
+        long bgWaitStart = global::System.Diagnostics.Stopwatch.GetTimestamp();
+        while (Volatile.Read(ref _activeBackgroundOrtTasks) > 0 &&
+               (global::System.Diagnostics.Stopwatch.GetTimestamp() - bgWaitStart) * 1000.0 / global::System.Diagnostics.Stopwatch.Frequency < 1000.0)
+        {
+            Thread.Sleep(10);
+        }
+        bool bgDrained = Volatile.Read(ref _activeBackgroundOrtTasks) == 0;
+
         try
         {
             _pipelineEngine.Dispose();
@@ -1104,11 +1243,9 @@ public sealed class VoiceLockController : IDisposable
         }
         finally
         {
-            if (gateAcquired)
-            {
-                try { _operationGate.Release(); } catch { }
-                _operationGate.Dispose();
-            }
+            _allOrtTasksDrainedOnDispose = gateAcquired && bgDrained && _pipelineEngine.AllOrtTasksDrainedOnDispose;
+            // Intentionally keep _operationGate permit held (do not Release before Dispose) so queued waiters
+            // cannot wake into disposed backends; SemaphoreSlim holds no OS kernel handle when AvailableWaitHandle is unused.
             lock (_disposeTokenLock)
             {
                 _disposeCts.Dispose();

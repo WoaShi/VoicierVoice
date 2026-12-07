@@ -48,6 +48,7 @@ public sealed class CommAudioMixerEngine : IDisposable
     private readonly ConcurrentDictionary<string, CommAudioTrackContext> _tracks = new(StringComparer.Ordinal);
     private readonly object _trackSnapshotLock = new();
     private readonly object _playbackLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
 
     private const int MaxConsecutiveRecoveryAttempts = 5;
     private static readonly long HealthyRunResetTicks = Stopwatch.Frequency * 5;
@@ -85,16 +86,17 @@ public sealed class CommAudioMixerEngine : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         lock (_trackSnapshotLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             _tracks[track.TrackKey] = track;
             RebuildTrackSnapshotLocked();
+            track.UpdatePlaybackSampleRate(ActiveSampleRate);
         }
-        track.UpdatePlaybackSampleRate(ActiveSampleRate);
+
         if (startOutputAsync)
         {
-            if (_wasapiOut is null)
-            {
-                _ = Task.Run(EnsureOutputStartedIfNeeded);
-            }
+            // Always dispatch EnsureOutputStartedIfNeeded rather than checking _wasapiOut lock-free
+            // so a concurrent StopOutputIfEmpty cannot leave active tracks with a stopped mixer.
+            _ = Task.Run(EnsureOutputStartedIfNeeded);
         }
         else
         {
@@ -152,7 +154,13 @@ public sealed class CommAudioMixerEngine : IDisposable
         Exception? startFault = null;
         lock (_playbackLock)
         {
-            if (string.Equals(_selectedOutputDeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            if (_disposed)
+            {
+                return;
+            }
+
+            bool sameDevice = string.Equals(_selectedOutputDeviceId, deviceId, StringComparison.OrdinalIgnoreCase);
+            if (sameDevice && (_wasapiOut is not null || _tracks.IsEmpty))
             {
                 return;
             }
@@ -162,10 +170,11 @@ public sealed class CommAudioMixerEngine : IDisposable
             if (_wasapiOut is not null)
             {
                 StopOutputLocked();
-                if (!_tracks.IsEmpty)
-                {
-                    startFault = StartOutputLocked();
-                }
+            }
+
+            if (!_tracks.IsEmpty)
+            {
+                startFault = StartOutputLocked();
             }
         }
 
@@ -249,11 +258,13 @@ public sealed class CommAudioMixerEngine : IDisposable
 
             int channels = Math.Max(1, mixFormat.Channels);
             WaveFormat providerFormat = WaveFormat.CreateIeeeFloatWaveFormat(mixFormat.SampleRate, channels);
-            Volatile.Write(ref _activeSampleRate, mixFormat.SampleRate);
-
-            foreach (CommAudioTrackContext t in _tracks.Values)
+            lock (_trackSnapshotLock)
             {
-                t.UpdatePlaybackSampleRate(mixFormat.SampleRate);
+                Volatile.Write(ref _activeSampleRate, mixFormat.SampleRate);
+                foreach (CommAudioTrackContext t in _trackSnapshot)
+                {
+                    t.UpdatePlaybackSampleRate(mixFormat.SampleRate);
+                }
             }
 
             var provider = new MixerSampleProvider(providerFormat, this);
@@ -324,7 +335,18 @@ public sealed class CommAudioMixerEngine : IDisposable
         }
 
         Exception? fault = e.Exception;
-        ThreadPool.QueueUserWorkItem(_ =>
+        CancellationToken disposeToken;
+        try
+        {
+            disposeToken = _disposeCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _faultRecoveryScheduled, 0);
+            return;
+        }
+
+        _ = Task.Run(async () =>
         {
             try
             {
@@ -342,11 +364,6 @@ public sealed class CommAudioMixerEngine : IDisposable
                     OutputFaulted?.Invoke(this, fault);
                 }
 
-                if (_disposed || _tracks.IsEmpty)
-                {
-                    return;
-                }
-
                 long now = Stopwatch.GetTimestamp();
                 long startedAt = Interlocked.Read(ref _lastOutputStartTick);
                 if (startedAt > 0 && now - startedAt >= HealthyRunResetTicks)
@@ -354,28 +371,50 @@ public sealed class CommAudioMixerEngine : IDisposable
                     Volatile.Write(ref _consecutiveRecoveryAttempts, 0);
                 }
 
-                int attempt = Interlocked.Increment(ref _consecutiveRecoveryAttempts);
-                if (attempt > MaxConsecutiveRecoveryAttempts)
+                while (!_disposed && !_tracks.IsEmpty && _wasapiOut is null)
                 {
-                    return;
-                }
-
-                int delayMs = Math.Min(8000, 500 << Math.Min(attempt - 1, 4));
-                Thread.Sleep(delayMs);
-
-                Exception? restartFault = null;
-                lock (_playbackLock)
-                {
-                    if (!_disposed && !_tracks.IsEmpty && _wasapiOut is null)
+                    int attempt = Interlocked.Increment(ref _consecutiveRecoveryAttempts);
+                    if (attempt > MaxConsecutiveRecoveryAttempts)
                     {
-                        restartFault = StartOutputLocked();
+                        break;
+                    }
+
+                    int delayMs = Math.Min(8000, 500 << Math.Min(attempt - 1, 4));
+                    await Task.Delay(delayMs, disposeToken).ConfigureAwait(false);
+
+                    Exception? restartFault = null;
+                    bool started = false;
+                    lock (_playbackLock)
+                    {
+                        if (_disposed || _tracks.IsEmpty)
+                        {
+                            break;
+                        }
+
+                        if (_wasapiOut is not null)
+                        {
+                            started = true;
+                        }
+                        else
+                        {
+                            restartFault = StartOutputLocked();
+                            started = _wasapiOut is not null;
+                        }
+                    }
+
+                    if (started)
+                    {
+                        break;
+                    }
+
+                    if (restartFault is not null)
+                    {
+                        OutputFaulted?.Invoke(this, restartFault);
                     }
                 }
-
-                if (restartFault is not null)
-                {
-                    OutputFaulted?.Invoke(this, restartFault);
-                }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch
             {
@@ -385,17 +424,27 @@ public sealed class CommAudioMixerEngine : IDisposable
             {
                 Interlocked.Exchange(ref _faultRecoveryScheduled, 0);
             }
-        });
+        }, CancellationToken.None);
     }
 
     private void StopOutputIfEmpty()
     {
+        Exception? restartFault = null;
         lock (_playbackLock)
         {
             if (_tracks.IsEmpty)
             {
                 StopOutputLocked();
+                if (!_disposed && !_tracks.IsEmpty && _wasapiOut is null)
+                {
+                    restartFault = StartOutputLocked();
+                }
             }
+        }
+
+        if (restartFault is not null)
+        {
+            OutputFaulted?.Invoke(this, restartFault);
         }
     }
 
@@ -605,6 +654,8 @@ public sealed class CommAudioMixerEngine : IDisposable
         }
 
         _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
         ClearAllTracks();
+        try { _disposeCts.Dispose(); } catch { }
     }
 }

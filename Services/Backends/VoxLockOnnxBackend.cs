@@ -324,10 +324,10 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
         // Defer publishing _isSessionLoaded until voiceprint tensors are completely restored so live
         // inference can never run against zero-initialized voiceprint buffers.
-        LoadChunkSessionLocked(options, publishLoaded: false);
-
         try
         {
+            LoadChunkSessionLocked(options, publishLoaded: false);
+
             if (!hadVoiceprint)
             {
                 lock (_inferenceLock)
@@ -388,7 +388,9 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
             string? rebuildWav = prevProfile is not null && File.Exists(prevProfile.SourceWavPath)
                 ? prevProfile.SourceWavPath
-                : (File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath) ? VoiceprintStorage.DefaultUserRawVoiceWavPath : null);
+                : (options.AutoLoadDefaultVoiceprint && File.Exists(VoiceprintStorage.DefaultUserRawVoiceWavPath)
+                    ? VoiceprintStorage.DefaultUserRawVoiceWavPath
+                    : null);
 
             if (rebuildWav is not null)
             {
@@ -412,7 +414,13 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         {
             lock (_inferenceLock)
             {
-                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: false);
+                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: true);
+                if (preservedN is not null && preservedK is not null && preservedV is not null)
+                {
+                    _enrollNBuffer = preservedN;
+                    _kBuffer = preservedK;
+                    _vBuffer = preservedV;
+                }
             }
             throw;
         }
@@ -506,7 +514,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
                 _stateIsA = true;
                 _needsCudaStateInit = true;
                 _useCudaIoBinding = _chunkSessionResult.ActiveBackend == ComputeBackend.Cuda && TryInitializeCudaIoBindings();
-                if (!_useCudaIoBinding)
+                if (!_useCudaIoBinding && _chunkSessionResult.ActiveBackend == ComputeBackend.Cpu)
                 {
                     TryInitializeCpuIoBindings();
                 }
@@ -554,7 +562,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         {
             lock (_inferenceLock)
             {
-                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: false);
+                ReleaseSessionResourcesLocked(clearProfile: false, releaseVoiceprintArrays: true);
             }
             throw;
         }
@@ -643,6 +651,12 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         {
             if (_disposed || !Volatile.Read(ref _isInitialized) || !Volatile.Read(ref _isSessionLoaded) ||
                 _chunkSessionResult is null || _runOptions is null)
+            {
+                output.Clear();
+                return;
+            }
+
+            if (input.Length != _doneSamples || output.Length != _doneSamples)
             {
                 output.Clear();
                 return;
@@ -1769,16 +1783,19 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         using var reader = new WaveFileReader(wavFilePath);
         int sourceRate = reader.WaveFormat.SampleRate;
         int channels = reader.WaveFormat.Channels;
-        if (sourceRate <= 0 || channels <= 0)
+        if (sourceRate is < 4000 or > 384000 || channels is < 1 or > 16)
         {
-            throw new InvalidDataException($"Invalid WAV format in '{wavFilePath}'.");
+            throw new InvalidDataException($"Invalid WAV format in '{wavFilePath}' (rate={sourceRate}, channels={channels}).");
         }
 
+        const int maxMonoSamples = 384000 * 120; // Cap decoded audio to guard against corrupt huge WAV headers.
+        long maxSamplesForRate = Math.Min(maxMonoSamples, (long)sourceRate * 300);
+        int initialCapacity = (int)Math.Clamp(reader.SampleCount + 1024, 4096, Math.Min(maxSamplesForRate, 2 * 1024 * 1024));
         ISampleProvider sampleProvider = reader.ToSampleProvider();
-        var monoList = new List<float>((int)Math.Min(int.MaxValue, reader.SampleCount + 1024));
+        var monoList = new List<float>(initialCapacity);
         float[] readChunk = new float[4096 * channels];
 
-        while (true)
+        while (monoList.Count < maxSamplesForRate)
         {
             int samplesRead = sampleProvider.Read(readChunk, 0, readChunk.Length);
             if (samplesRead <= 0)
@@ -1788,7 +1805,8 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
 
             if (channels == 1)
             {
-                for (int i = 0; i < samplesRead; i++)
+                int remaining = (int)Math.Min(samplesRead, maxSamplesForRate - monoList.Count);
+                for (int i = 0; i < remaining; i++)
                 {
                     monoList.Add(readChunk[i]);
                 }
@@ -1796,7 +1814,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
             else
             {
                 float invCh = 1f / channels;
-                int frames = samplesRead / channels;
+                int frames = (int)Math.Min(samplesRead / channels, maxSamplesForRate - monoList.Count);
                 for (int f = 0; f < frames; f++)
                 {
                     float sum = 0f;
@@ -2153,7 +2171,7 @@ public sealed class VoxLockOnnxBackend : IVoiceIsolatorBackend
         profile = null;
         try
         {
-            using var fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: false);
 
             byte[] magic = reader.ReadBytes(CacheMagic.Length);

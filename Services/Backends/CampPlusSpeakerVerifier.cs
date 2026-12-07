@@ -157,7 +157,9 @@ public sealed class CampPlusEmbedder : IDisposable
 
     public static string GetProfileCachePath(string svModelSha256)
     {
-        string safe = string.IsNullOrWhiteSpace(svModelSha256) ? "default" : svModelSha256.ToLowerInvariant();
+        string safe = string.IsNullOrWhiteSpace(svModelSha256)
+            ? "default"
+            : VoiceprintStorage.SanitizeHashToken(svModelSha256);
         return Path.Combine(VoiceprintStorage.AppDataDirectory, $"sv_cache_{safe}.bin");
     }
 
@@ -1278,31 +1280,51 @@ public sealed class CampPlusEmbedder : IDisposable
 /// <summary>
 /// Asynchronous progressive speaker-verification gate attached downstream of VoxLock.
 /// Adds 0 ms latency to the audio hot path while cutting off solo non-target speakers
-/// via voiced pitch/cepstrum pre-screening (~80–96 ms) and sliding-window CAM++ verification (~160–256 ms).
+/// via dual-buffer (pre/post-VoxLock) sliding-window CAM++ verification (~224–320 ms)
+/// without ducking or clipping the target speaker's 2nd or final syllables.
 /// </summary>
 public sealed class SpeakerVerificationGate : IDisposable
 {
     private const int ActiveHistoryCapacity = 16000; // 1.0 s @ 16 kHz
-    private const int RingCapacity = 32768;          // 2.048 s @ 16 kHz
+    private const int RingCapacity = 32768;          // 2.048 s @ 16 kHz (in sample pairs)
     private const int SilenceResetSamples = 3200;    // 200 ms continuous silence resets utterance state
-    private const float ActiveSpeechMinRms = 0.0006f; // PushAndApplyGate already gates on pre-VoxLock Silero VAD
+    private const float BaseActivePostMinRms = 0.0010f;
+    private const float BaseActivePreMinRms = 0.004f;
+    private const float InitialNoiseFloorRms = 0.0005f;
+    private const int PreAlignDelaySamples = 384;    // 24 ms VoxLock STFT OLA delay @ 16 kHz for phase-aligned high-pitch rescue
     private const float AttackStep = 1f / 128f;      // ~8 ms fade-in @ 16 kHz
     private const float ReleaseStep = 1f / 160f;     // ~10 ms fade-out @ 16 kHz
+    private const float RescueBlendStep = 1f / 256f; // ~16 ms clickless high-pitch rescue crossfade @ 16 kHz
 
     private readonly CampPlusEmbedder _embedder;
-    private readonly AudioRingBuffer _postVoxRing = new(RingCapacity);
+    // Interleaved [pre0, post0, pre1, post1, ...] SPSC ring so pre/post stay atomically aligned across clears & skips.
+    private readonly AudioRingBuffer _probePairRing = new(RingCapacity * 2);
     private readonly AutoResetEvent _workSignal = new(false);
     private readonly Thread _workerThread;
 
+    // DSP-thread-only scratch & 24 ms pre-VoxLock alignment delay line (zero hot-path allocations)
+    private readonly float[] _interleaveScratch = new float[2048];
+    private readonly float[] _preDelay384 = new float[PreAlignDelaySamples];
+    private int _preDelayPos;
+    private int _preDelayResetPending;
+
     // Worker-only state (not touched on DSP thread)
-    private readonly float[] _readScratch = new float[2048];
-    private readonly float[] _activeBuffer = new float[ActiveHistoryCapacity];
+    private readonly float[] _readScratch = new float[1024];
+    private readonly float[] _preBlock512 = new float[512];
+    private readonly float[] _postBlock512 = new float[512];
+    private readonly float[] _pendingPreProbe512 = new float[512];
+    private readonly float[] _pendingPostProbe512 = new float[512];
+    private readonly float[] _postActiveBuffer = new float[ActiveHistoryCapacity];
+    private readonly float[] _preActiveBuffer = new float[ActiveHistoryCapacity];
     private readonly float[] _embScratch = new float[CampPlusEmbedder.EmbeddingDim];
     private readonly float[] _cepScratch = new float[CampPlusEmbedder.CepstrumDim];
     private int _activeLength;
     private int _samplesSinceLastEval;
     private bool _stage1Done;
-    private bool _stage1LowScore;
+    private float _stage1Score = 1.0f;
+    private bool _stage2aDone;
+    private float _stage2aScore = 1.0f;
+    private bool _stage2bDone;
     private bool _stage2Done;
     private bool _isRejected;
     private bool _initialRejectedLstmResetDone;
@@ -1313,20 +1335,37 @@ public sealed class SpeakerVerificationGate : IDisposable
     private int _consecutiveRecoveryHits;
     private int _workerSilentSamples;
     private int _handledResetEpoch;
+    private int _handledProfileEpoch;
+    private int _consecutivePreProbeFrames;
+    private int _consecutiveUnvoicedLowPostFrames;
+    private bool _usePreVoxProbe;
+    private bool _hasPendingPreProbe;
+    private bool _hasDistinctPreSamples;
+    private float _preNoiseFloor = InitialNoiseFloorRms;
+    private float _postNoiseFloor = InitialNoiseFloorRms;
+    private float _sessionPeakPreRms;
+    private float _sessionPeakPostRms;
+    private float _utterancePeakRms;
+    private float _utterancePeakPostRms;
+    private float _utteranceMaxScore;
+    private int _consecutiveSoftTailSkips;
+    private int _overSuppressSamples;
+    private int _samplesSinceRescueEval;
 
     // Cross-thread lock-free communication (DSP <-> SV worker)
     private SpeakerVerificationProfile? _profile;
     private volatile bool _isEnabled = true;
     private float _targetGain = 1.0f;
+    private float _targetRescueBlend;
     private float _lastScore;
     private int _resetEpoch;
+    private int _profileEpoch;
     private int _pendingVoxLstmReset;
     private int _silentSamples;
-    private int _consecutivePreProbeFrames;
-    private int _usePreVoxProbe;
 
     // DSP-thread state (atomic via Volatile.Read/Write so ResetStreamState never races DSP thread)
     private float _appliedGain = 1.0f;
+    private float _appliedRescueBlend;
 
     private volatile bool _stopRequested;
     private volatile bool _disposed;
@@ -1367,11 +1406,14 @@ public sealed class SpeakerVerificationGate : IDisposable
     public float CurrentTargetGain => Volatile.Read(ref _targetGain);
     public float LastSimilarityScore => Volatile.Read(ref _lastScore);
     public bool IsGateSuppressing => _isEnabled && HasProfile && Volatile.Read(ref _targetGain) < 0.5f;
-    public bool NeedsGainRampToUnity => Volatile.Read(ref _appliedGain) < 0.9999f;
+    public bool IsRescueBlendActive => _isEnabled && HasProfile && Volatile.Read(ref _targetRescueBlend) > 0.5f;
+    public bool NeedsGainRampToUnity =>
+        Volatile.Read(ref _appliedGain) < 0.9999f || Volatile.Read(ref _appliedRescueBlend) > 1e-4f;
 
     public void SetProfile(SpeakerVerificationProfile? profile)
     {
         Volatile.Write(ref _profile, profile);
+        Interlocked.Increment(ref _profileEpoch);
         ResetStreamStateCore(resetAppliedGain: profile is not null);
     }
 
@@ -1380,14 +1422,15 @@ public sealed class SpeakerVerificationGate : IDisposable
     private void ResetStreamStateCore(bool resetAppliedGain)
     {
         Interlocked.Exchange(ref _silentSamples, 0);
-        Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-        Interlocked.Exchange(ref _usePreVoxProbe, 0);
         Interlocked.Increment(ref _resetEpoch);
         Interlocked.Exchange(ref _pendingVoxLstmReset, 0);
         Volatile.Write(ref _targetGain, 1.0f);
+        Volatile.Write(ref _targetRescueBlend, 0.0f);
         if (resetAppliedGain)
         {
+            Interlocked.Exchange(ref _preDelayResetPending, 1);
             Volatile.Write(ref _appliedGain, 1.0f);
+            Volatile.Write(ref _appliedRescueBlend, 0.0f);
         }
         Volatile.Write(ref _lastScore, 0.0f);
         TrySignalWork();
@@ -1410,12 +1453,13 @@ public sealed class SpeakerVerificationGate : IDisposable
         int prev = next - clamped;
         if (prev < SilenceResetSamples && next >= SilenceResetSamples)
         {
-            Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-            Interlocked.Exchange(ref _usePreVoxProbe, 0);
             Interlocked.Increment(ref _resetEpoch);
             Interlocked.Exchange(ref _pendingVoxLstmReset, 0);
+            Interlocked.Exchange(ref _preDelayResetPending, 1);
             Volatile.Write(ref _targetGain, 1.0f);
+            Volatile.Write(ref _targetRescueBlend, 0.0f);
             Volatile.Write(ref _appliedGain, 1.0f);
+            Volatile.Write(ref _appliedRescueBlend, 0.0f);
             Volatile.Write(ref _lastScore, 0.0f);
             TrySignalWork();
         }
@@ -1433,9 +1477,9 @@ public sealed class SpeakerVerificationGate : IDisposable
 
     /// <summary>
     /// DSP hot-path entry point (zero allocations, zero locks).
-    /// Taps <paramref name="preVoxSamples"/> when VoxLock strongly attenuates (&gt; 18 dB) so
-    /// Stage 1/2 catches non-target speech before spectral crumbs are reshaped, while
-    /// tapping un-attenuated <paramref name="postVoxSamples"/> whenever target voice is present.
+    /// Enqueues aligned (preVox, postVox) pairs to the SV worker so VoxLock attenuation triggers
+    /// pre-VoxLock close-mic detection while un-attenuated target onset glitches and high-pitch
+    /// VoxLock over-suppression can be rescued by phase-aligned raw audio.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void PushAndApplyGate(
@@ -1450,10 +1494,28 @@ public sealed class SpeakerVerificationGate : IDisposable
             return;
         }
 
+        bool hasDistinctPre = preVoxSamples.Length == postVoxSamples.Length &&
+            !Unsafe.AreSame(
+                ref MemoryMarshal.GetReference(preVoxSamples),
+                ref MemoryMarshal.GetReference(postVoxSamples));
+
+        if (Interlocked.Exchange(ref _preDelayResetPending, 0) != 0)
+        {
+            Array.Clear(_preDelay384);
+            _preDelayPos = 0;
+        }
+
         if (!_isEnabled || Volatile.Read(ref _profile) is null || !_embedder.IsInitialized)
         {
             Volatile.Write(ref _targetGain, 1.0f);
-            ApplyRampInPlace(postVoxSamples, 1.0f);
+            Volatile.Write(ref _targetRescueBlend, 0.0f);
+            ProcessPreDelayEnqueueAndApply(
+                preVoxSamples,
+                postVoxSamples,
+                hasDistinctPre,
+                enqueueToWorker: false,
+                targetGain: 1.0f,
+                targetRescue: 0.0f);
             return;
         }
 
@@ -1465,56 +1527,162 @@ public sealed class SpeakerVerificationGate : IDisposable
 
         Interlocked.Exchange(ref _silentSamples, 0);
 
-        // 1. Choose pre-VoxLock probe with 2-frame hysteresis + 0.008 absolute ceiling when VoxLock attenuates > 18 dB.
-        bool canComparePre = preVoxSamples.Length == postVoxSamples.Length;
-        float preRms = canComparePre ? CampPlusEmbedder.ComputeRms(preVoxSamples) : 0f;
-        float postRms = CampPlusEmbedder.ComputeRms(postVoxSamples);
-        bool usePre = Volatile.Read(ref _usePreVoxProbe) != 0;
-        if (!canComparePre)
-        {
-            usePre = false;
-            Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-            Volatile.Write(ref _usePreVoxProbe, 0);
-        }
-        else if (!usePre)
-        {
-            if (preRms > 0.006f && postRms < 0.008f && postRms < preRms * 0.12f)
-            {
-                if (Interlocked.Increment(ref _consecutivePreProbeFrames) >= 2)
-                {
-                    usePre = true;
-                    Volatile.Write(ref _usePreVoxProbe, 1);
-                }
-            }
-            else
-            {
-                Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-            }
-        }
-        else if (postRms >= 0.012f || postRms >= preRms * 0.20f)
-        {
-            usePre = false;
-            Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-            Volatile.Write(ref _usePreVoxProbe, 0);
-        }
+        // 1 & 2. Single-pass 24 ms phase-aligned pre-VoxLock delay, lock-free interleaved SPSC enqueue
+        //        (sample-aligned delayedPre paired with raw postVox), and clickless rescue + gain ramp.
+        float targetGain = Volatile.Read(ref _targetGain);
+        float targetRescue = Volatile.Read(ref _targetRescueBlend);
+        ProcessPreDelayEnqueueAndApply(
+            preVoxSamples,
+            postVoxSamples,
+            hasDistinctPre,
+            enqueueToWorker: true,
+            targetGain,
+            targetRescue);
 
-        ReadOnlySpan<float> probeSpan = usePre ? preVoxSamples : postVoxSamples;
-        if (_postVoxRing.AvailableWrite >= probeSpan.Length)
-        {
-            _postVoxRing.Write(probeSpan);
-        }
-
-        if (_postVoxRing.AvailableRead >= 512)
+        if (_probePairRing.AvailableRead >= 1024)
         {
             TrySignalWork();
         }
 
-        // 2. Smoothly ramp gain toward current target without clicks.
-        float targetGain = Volatile.Read(ref _targetGain);
-        ApplyRampInPlace(postVoxSamples, targetGain);
-
-        // 3. Deliver asynchronous VoxLock LSTM reset signal when Male B has been rejected.
+        // 3. Deliver asynchronous VoxLock LSTM reset signal when non-target speech has been rejected.
         requestVoxLstmReset = Interlocked.Exchange(ref _pendingVoxLstmReset, 0) != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void ProcessPreDelayEnqueueAndApply(
+        ReadOnlySpan<float> preVoxSamples,
+        Span<float> postVoxSamples,
+        bool hasDistinctPre,
+        bool enqueueToWorker,
+        float targetGain,
+        float targetRescue)
+    {
+        int totalPairs = postVoxSamples.Length;
+        bool canEnqueue = enqueueToWorker && _probePairRing.AvailableWrite >= totalPairs * 2;
+        int maxChunkPairs = _interleaveScratch.Length >> 1;
+
+        if (!hasDistinctPre)
+        {
+            if (canEnqueue)
+            {
+                int offset = 0;
+                while (offset < totalPairs)
+                {
+                    int chunkPairs = Math.Min(maxChunkPairs, totalPairs - offset);
+                    Span<float> dst = _interleaveScratch.AsSpan(0, chunkPairs * 2);
+                    for (int i = 0; i < chunkPairs; i++)
+                    {
+                        float p = postVoxSamples[offset + i];
+                        dst[i * 2] = p;
+                        dst[i * 2 + 1] = p;
+                    }
+                    _probePairRing.Write(dst);
+                    offset += chunkPairs;
+                }
+            }
+
+            Volatile.Write(ref _appliedRescueBlend, 0f);
+            ApplyRampInPlace(postVoxSamples, targetGain);
+            return;
+        }
+
+        float[] delay = _preDelay384;
+        int pos = _preDelayPos;
+        float g = Volatile.Read(ref _appliedGain);
+        float r = Volatile.Read(ref _appliedRescueBlend);
+        bool rescueActive = r > 1e-4f || targetRescue > 1e-4f;
+
+        if (!rescueActive)
+        {
+            int offset = 0;
+            while (offset < totalPairs)
+            {
+                int chunkPairs = Math.Min(maxChunkPairs, totalPairs - offset);
+                if (canEnqueue)
+                {
+                    Span<float> dst = _interleaveScratch.AsSpan(0, chunkPairs * 2);
+                    for (int i = 0; i < chunkPairs; i++)
+                    {
+                        float delayedPre = delay[pos];
+                        float preSample = preVoxSamples[offset + i];
+                        delay[pos] = float.IsFinite(preSample) ? preSample : 0f;
+                        if (++pos >= PreAlignDelaySamples) pos = 0;
+
+                        dst[i * 2] = delayedPre;
+                        dst[i * 2 + 1] = postVoxSamples[offset + i];
+                    }
+                    _probePairRing.Write(dst);
+                }
+                else
+                {
+                    for (int i = 0; i < chunkPairs; i++)
+                    {
+                        float preSample = preVoxSamples[offset + i];
+                        delay[pos] = float.IsFinite(preSample) ? preSample : 0f;
+                        if (++pos >= PreAlignDelaySamples) pos = 0;
+                    }
+                }
+                offset += chunkPairs;
+            }
+
+            _preDelayPos = pos;
+            Volatile.Write(ref _appliedRescueBlend, 0f);
+            ApplyRampInPlace(postVoxSamples, targetGain);
+            return;
+        }
+
+        int off = 0;
+        while (off < totalPairs)
+        {
+            int chunkPairs = Math.Min(maxChunkPairs, totalPairs - off);
+            Span<float> dst = canEnqueue ? _interleaveScratch.AsSpan(0, chunkPairs * 2) : default;
+            for (int i = 0; i < chunkPairs; i++)
+            {
+                int idx = off + i;
+                float delayedPre = delay[pos];
+                float preSample = preVoxSamples[idx];
+                delay[pos] = float.IsFinite(preSample) ? preSample : 0f;
+                if (++pos >= PreAlignDelaySamples) pos = 0;
+
+                float rawPost = postVoxSamples[idx];
+                if (canEnqueue)
+                {
+                    dst[i * 2] = delayedPre;
+                    dst[i * 2 + 1] = rawPost;
+                }
+
+                if (r < targetRescue)
+                {
+                    r = MathF.Min(targetRescue, r + RescueBlendStep);
+                }
+                else if (r > targetRescue)
+                {
+                    r = MathF.Max(targetRescue, r - RescueBlendStep);
+                }
+
+                if (g < targetGain)
+                {
+                    g = MathF.Min(targetGain, g + AttackStep);
+                }
+                else if (g > targetGain)
+                {
+                    g = MathF.Max(targetGain, g - ReleaseStep);
+                }
+
+                float blended = rawPost * (1f - r) + delayedPre * r;
+                postVoxSamples[idx] = blended * g;
+            }
+
+            if (canEnqueue)
+            {
+                _probePairRing.Write(dst);
+            }
+            off += chunkPairs;
+        }
+
+        _preDelayPos = pos;
+        Volatile.Write(ref _appliedRescueBlend, r);
+        Volatile.Write(ref _appliedGain, g);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1575,15 +1743,23 @@ public sealed class SpeakerVerificationGate : IDisposable
 
             try
             {
+                int currentProfileEpoch = Volatile.Read(ref _profileEpoch);
+                if (_handledProfileEpoch != currentProfileEpoch)
+                {
+                    _handledProfileEpoch = currentProfileEpoch;
+                    ResetWorkerNoiseFloorState();
+                }
+
                 int currentEpoch = Volatile.Read(ref _resetEpoch);
                 if (_handledResetEpoch != currentEpoch)
                 {
                     _handledResetEpoch = currentEpoch;
-                    _postVoxRing.Clear();
+                    _probePairRing.Clear();
                     ResetWorkerUtteranceState();
                     if (Volatile.Read(ref _resetEpoch) == currentEpoch)
                     {
                         Volatile.Write(ref _targetGain, 1.0f);
+                        Volatile.Write(ref _targetRescueBlend, 0.0f);
                         Volatile.Write(ref _lastScore, 0.0f);
                         Interlocked.Exchange(ref _pendingVoxLstmReset, 0);
                     }
@@ -1592,45 +1768,63 @@ public sealed class SpeakerVerificationGate : IDisposable
                 SpeakerVerificationProfile? profile = Volatile.Read(ref _profile);
                 if (!_isEnabled || profile is null || !_embedder.IsInitialized)
                 {
-                    if (_postVoxRing.AvailableRead > 0)
+                    if (_probePairRing.AvailableRead > 0)
                     {
-                        _postVoxRing.Clear();
+                        _probePairRing.Clear();
                     }
                     continue;
                 }
 
-                // Consumer-only backlog trim if worker was starved: keeps SPSC ReadCount ownership intact.
-                int backlog = _postVoxRing.AvailableRead;
-                if (backlog > 16384)
+                // Consumer-only backlog trim if worker was starved: always skip an even float count to keep (pre, post) aligned.
+                int backlog = _probePairRing.AvailableRead;
+                if (backlog > 32768)
                 {
-                    _postVoxRing.Skip(backlog - 8192);
+                    int toSkip = (backlog - 16384) & ~1;
+                    if (toSkip > 0)
+                    {
+                        _probePairRing.Skip(toSkip);
+                    }
                 }
 
-                // Drain in 512-sample (32 ms) units so Stage 0 pitch/cepstrum & progressive stages run promptly.
-                while (!_stopRequested && _postVoxRing.AvailableRead >= 512)
+                // Drain in 512-pair (32 ms) units so progressive stages run promptly.
+                while (!_stopRequested && _probePairRing.AvailableRead >= 1024)
                 {
+                    currentProfileEpoch = Volatile.Read(ref _profileEpoch);
+                    if (_handledProfileEpoch != currentProfileEpoch)
+                    {
+                        _handledProfileEpoch = currentProfileEpoch;
+                        ResetWorkerNoiseFloorState();
+                    }
+
                     currentEpoch = Volatile.Read(ref _resetEpoch);
                     if (_handledResetEpoch != currentEpoch)
                     {
                         _handledResetEpoch = currentEpoch;
-                        _postVoxRing.Clear();
+                        _probePairRing.Clear();
                         ResetWorkerUtteranceState();
                         if (Volatile.Read(ref _resetEpoch) == currentEpoch)
                         {
                             Volatile.Write(ref _targetGain, 1.0f);
+                            Volatile.Write(ref _targetRescueBlend, 0.0f);
                             Volatile.Write(ref _lastScore, 0.0f);
                             Interlocked.Exchange(ref _pendingVoxLstmReset, 0);
                         }
                         break;
                     }
 
-                    int read = _postVoxRing.Read(_readScratch.AsSpan(0, 512));
-                    if (read < 512)
+                    int read = _probePairRing.Read(_readScratch.AsSpan(0, 1024));
+                    if (read < 1024)
                     {
                         break;
                     }
 
-                    ProcessWorkerBlock512(_readScratch.AsSpan(0, 512), profile, currentEpoch);
+                    for (int i = 0; i < 512; i++)
+                    {
+                        _preBlock512[i] = _readScratch[i * 2];
+                        _postBlock512[i] = _readScratch[i * 2 + 1];
+                    }
+
+                    ProcessWorkerBlock512(_preBlock512, _postBlock512, profile, currentEpoch);
                 }
             }
             catch
@@ -1643,13 +1837,26 @@ public sealed class SpeakerVerificationGate : IDisposable
         }
     }
 
+    private void ResetWorkerNoiseFloorState()
+    {
+        _preNoiseFloor = InitialNoiseFloorRms;
+        _postNoiseFloor = InitialNoiseFloorRms;
+        _sessionPeakPreRms = 0f;
+        _sessionPeakPostRms = 0f;
+        _consecutiveUnvoicedLowPostFrames = 0;
+    }
+
     private void ResetWorkerUtteranceState()
     {
-        Array.Clear(_activeBuffer);
+        Array.Clear(_postActiveBuffer);
+        Array.Clear(_preActiveBuffer);
         _activeLength = 0;
         _samplesSinceLastEval = 0;
         _stage1Done = false;
-        _stage1LowScore = false;
+        _stage1Score = 1.0f;
+        _stage2aDone = false;
+        _stage2aScore = 1.0f;
+        _stage2bDone = false;
         _stage2Done = false;
         _isRejected = false;
         _initialRejectedLstmResetDone = false;
@@ -1659,26 +1866,180 @@ public sealed class SpeakerVerificationGate : IDisposable
         _rejectedPollIndex = 0;
         _consecutiveRecoveryHits = 0;
         _workerSilentSamples = 0;
+        _consecutivePreProbeFrames = 0;
+        _usePreVoxProbe = false;
+        _hasPendingPreProbe = false;
+        _hasDistinctPreSamples = false;
+        _utterancePeakRms = 0f;
+        _utterancePeakPostRms = 0f;
+        _utteranceMaxScore = 0f;
+        _consecutiveSoftTailSkips = 0;
+        _overSuppressSamples = 0;
+        _samplesSinceRescueEval = 0;
     }
 
-    private void ProcessWorkerBlock512(ReadOnlySpan<float> block512, SpeakerVerificationProfile profile, int currentEpoch)
+    private void AppendActivePair(ReadOnlySpan<float> pre512, ReadOnlySpan<float> post512)
     {
-        float rms = CampPlusEmbedder.ComputeRms(block512);
-        if (!float.IsFinite(rms) || rms < ActiveSpeechMinRms)
+        if (_activeLength + 512 <= ActiveHistoryCapacity)
+        {
+            post512.CopyTo(_postActiveBuffer.AsSpan(_activeLength, 512));
+            pre512.CopyTo(_preActiveBuffer.AsSpan(_activeLength, 512));
+            _activeLength += 512;
+        }
+        else
+        {
+            int shift = (_activeLength + 512) - ActiveHistoryCapacity;
+            int keep = _activeLength - shift;
+            _postActiveBuffer.AsSpan(shift, keep).CopyTo(_postActiveBuffer.AsSpan(0, keep));
+            post512.CopyTo(_postActiveBuffer.AsSpan(keep, 512));
+            _preActiveBuffer.AsSpan(shift, keep).CopyTo(_preActiveBuffer.AsSpan(0, keep));
+            pre512.CopyTo(_preActiveBuffer.AsSpan(keep, 512));
+            _activeLength = ActiveHistoryCapacity;
+        }
+
+        _samplesSinceLastEval += 512;
+    }
+
+    private void ProcessWorkerBlock512(
+        ReadOnlySpan<float> pre512,
+        ReadOnlySpan<float> post512,
+        SpeakerVerificationProfile profile,
+        int currentEpoch)
+    {
+        float preRms = CampPlusEmbedder.ComputeRms(pre512);
+        float postRms = CampPlusEmbedder.ComputeRms(post512);
+        if (!float.IsFinite(preRms)) preRms = 0f;
+        if (!float.IsFinite(postRms)) postRms = 0f;
+
+        if (!_hasDistinctPreSamples &&
+            (MathF.Abs(preRms - postRms) > 1e-6f || pre512[0] != post512[0] || pre512[255] != post512[255]))
+        {
+            _hasDistinctPreSamples = true;
+        }
+
+        // Track slow session peak envelopes and adaptive ambient noise floors so
+        // steady room hum / fans (including 0 dB..-6 dB SNR) neither false-trigger usePre nor cause rescue backfire,
+        // while quiet microphones (e.g. 0.0039 speech RMS) keep a low speech-acceptance threshold.
+        _sessionPeakPreRms = preRms > _sessionPeakPreRms ? preRms : _sessionPeakPreRms * 0.9995f;
+        _sessionPeakPostRms = postRms > _sessionPeakPostRms ? postRms : _sessionPeakPostRms * 0.9995f;
+
+        bool preVoiced = false;
+        float preLogF0 = 0f;
+        if (_hasDistinctPreSamples && preRms > 0.008f && postRms < 0.012f)
+        {
+            preVoiced = _embedder.TryAnalyzeVoicedFrame(pre512, out preLogF0, _cepScratch);
+        }
+
+        // Count both clean silence pauses (postRms < 0.003) and noisy-room VoxLock residual pauses
+        // (unvoiced pre with postRms < 0.010 && < 0.25x pre) so _preNoiseFloor converges in 0 dB fan rooms.
+        bool lowPostUnvoiced = !preVoiced &&
+            (postRms < 0.003f || (_hasDistinctPreSamples && postRms < 0.010f && postRms < preRms * 0.25f));
+        if (lowPostUnvoiced)
+        {
+            _consecutiveUnvoicedLowPostFrames++;
+        }
+        else
+        {
+            _consecutiveUnvoicedLowPostFrames = 0;
+        }
+
+        if (preRms < _preNoiseFloor)
+        {
+            _preNoiseFloor = MathF.Max(0.0002f, _preNoiseFloor * 0.80f + preRms * 0.20f);
+        }
+        else if (lowPostUnvoiced)
+        {
+            // Only track above 0.012 after >= 4 consecutive unvoiced low-post frames (128 ms = real stationary fan/AC,
+            // never a single 32 ms unvoiced consonant).
+            float preFloorCap = _consecutiveUnvoicedLowPostFrames >= 4
+                ? MathF.Min(0.30f, MathF.Max(0.020f, _sessionPeakPreRms * 0.95f))
+                : (_sessionPeakPreRms > 0.004f ? MathF.Min(0.012f, _sessionPeakPreRms * 0.15f) : 0.004f);
+            if (preRms < preFloorCap)
+            {
+                float alpha = _consecutiveUnvoicedLowPostFrames >= 4 ? 0.08f : 0.015f;
+                _preNoiseFloor = MathF.Min(preFloorCap, _preNoiseFloor * (1f - alpha) + preRms * alpha);
+            }
+        }
+
+        // Keep _postNoiseFloor strictly below quiet speech (0.0035 RMS) and only raise it on unvoiced frames
+        // so a quiet speaker (0.0035 RMS) following a loud speaker (0.16 RMS) is never absorbed into the noise floor.
+        float postFloorCap = _sessionPeakPostRms > 0.004f
+            ? MathF.Min(0.0018f, _sessionPeakPostRms * 0.08f)
+            : 0.0008f;
+        if (postRms < _postNoiseFloor)
+        {
+            _postNoiseFloor = MathF.Max(0.0002f, _postNoiseFloor * 0.80f + postRms * 0.20f);
+        }
+        else if (postRms < postFloorCap && !preVoiced)
+        {
+            _postNoiseFloor = MathF.Min(postFloorCap, _postNoiseFloor * 0.985f + postRms * 0.015f);
+        }
+
+        // Pre-VoxLock probe detection (on 24 ms phase-aligned pre/post pairs):
+        // Activate when pre is VOICED speech above room/fan floor AND VoxLock attenuates > 18 dB for 2 blocks,
+        // while sparing quieter unvoiced/breath dips (< 65% of prior aligned post peak) inside an already-active target utterance.
+        float preSpeechMin = MathF.Max(0.012f, _preNoiseFloor * 2.5f);
+        bool blockedByPriorPostPeak = _utterancePeakPostRms >= 0.015f && preRms < _utterancePeakPostRms * 0.65f;
+        bool justEnabledPreProbe = false;
+        if (!_usePreVoxProbe)
+        {
+            if (_hasDistinctPreSamples &&
+                !blockedByPriorPostPeak &&
+                preVoiced &&
+                preRms > preSpeechMin &&
+                postRms < 0.008f &&
+                postRms < preRms * 0.12f)
+            {
+                _consecutivePreProbeFrames++;
+                if (_consecutivePreProbeFrames == 1)
+                {
+                    pre512.CopyTo(_pendingPreProbe512);
+                    post512.CopyTo(_pendingPostProbe512);
+                    _hasPendingPreProbe = true;
+                }
+                else if (_consecutivePreProbeFrames >= 2)
+                {
+                    _usePreVoxProbe = true;
+                    justEnabledPreProbe = true;
+                }
+            }
+            else
+            {
+                _consecutivePreProbeFrames = 0;
+                _hasPendingPreProbe = false;
+            }
+        }
+        else if (postRms >= 0.012f || postRms >= preRms * 0.20f)
+        {
+            _usePreVoxProbe = false;
+            _consecutivePreProbeFrames = 0;
+            _hasPendingPreProbe = false;
+        }
+
+        float probeRms = _usePreVoxProbe ? preRms : postRms;
+        float minActiveRms = _usePreVoxProbe
+            ? MathF.Max(BaseActivePreMinRms, _preNoiseFloor * 1.5f)
+            : MathF.Max(BaseActivePostMinRms, _postNoiseFloor * 1.8f);
+        // During early onset (< 320 ms), ignore near-silent inter-word gaps (< 5% of peak post RMS) so unvoiced pauses
+        // do not dilute the 224-256 ms CAM++ window.
+        float earlyRelFloor = (!_usePreVoxProbe && !_stage2Done && _utterancePeakPostRms > 0.02f)
+            ? _utterancePeakPostRms * 0.05f
+            : 0f;
+
+        if (probeRms < MathF.Max(minActiveRms, earlyRelFloor))
         {
             if (_activeLength > 0 || _isRejected || _stage1Done || _consecutivePitchMismatch > 0)
             {
-                _workerSilentSamples += block512.Length;
+                _workerSilentSamples += 512;
                 if (_workerSilentSamples >= SilenceResetSamples)
                 {
                     // Natural silence pause (>= 200 ms) resets utterance even when Silero-VAD is disabled (e.g. VoiceComm default).
                     ResetWorkerUtteranceState();
-                    Interlocked.Exchange(ref _consecutivePreProbeFrames, 0);
-                    Interlocked.Exchange(ref _usePreVoxProbe, 0);
                     if (Volatile.Read(ref _resetEpoch) == currentEpoch)
                     {
                         Interlocked.Exchange(ref _pendingVoxLstmReset, 0);
                         Volatile.Write(ref _targetGain, 1.0f);
+                        Volatile.Write(ref _targetRescueBlend, 0.0f);
                         Volatile.Write(ref _lastScore, 0.0f);
                     }
                 }
@@ -1687,70 +2048,153 @@ public sealed class SpeakerVerificationGate : IDisposable
         }
 
         _workerSilentSamples = 0;
-
-        // Append active block into 1.0 s rolling buffer.
-        if (_activeLength + 512 <= ActiveHistoryCapacity)
+        if (probeRms > _utterancePeakRms)
         {
-            block512.CopyTo(_activeBuffer.AsSpan(_activeLength, 512));
-            _activeLength += 512;
+            _utterancePeakRms = probeRms;
         }
         else
         {
-            int shift = (_activeLength + 512) - ActiveHistoryCapacity;
-            int keep = _activeLength - shift;
-            _activeBuffer.AsSpan(shift, keep).CopyTo(_activeBuffer.AsSpan(0, keep));
-            block512.CopyTo(_activeBuffer.AsSpan(keep, 512));
-            _activeLength = ActiveHistoryCapacity;
+            // ~440 ms half-life so a brief loud syllable does not mask a subsequent quiet speaker takeover in Stage 3.
+            _utterancePeakRms = _utterancePeakRms * 0.95f + probeRms * 0.05f;
+        }
+        if (postRms > _utterancePeakPostRms && (!_hasDistinctPreSamples || preRms >= 0.005f))
+        {
+            _utterancePeakPostRms = postRms;
         }
 
-        _samplesSinceLastEval += 512;
-
-        // Stage 0 (64-96 ms pre-screening): only active prior to Stage 1 so later prosody shifts never hard-cut target speech.
-        if (!_stage1Done && !_isRejected && profile.HasPitchProfile &&
-            _embedder.TryAnalyzeVoicedFrame(block512, out float logF0, _cepScratch))
+        // If block 0 had loud non-target speech crushed below minActiveRms by VoxLock before usePre confirmed on block 1,
+        // recover that stashed first block so Stage 2a cutoff stays <= 224 ms.
+        if (justEnabledPreProbe && _hasPendingPreProbe && _activeLength == 0)
         {
-            if (Volatile.Read(ref _resetEpoch) != currentEpoch)
-            {
-                return;
-            }
+            _hasPendingPreProbe = false;
+            AppendActivePair(_pendingPreProbe512, _pendingPostProbe512);
+        }
+        else
+        {
+            _hasPendingPreProbe = false;
+        }
 
-            float pitchTol = MathF.Max(0.45f, profile.LogF0Std * 3.2f);
-            float cepSim = CampPlusEmbedder.Dot(_cepScratch, profile.Cepstrum16);
-            if (MathF.Abs(logF0 - profile.LogF0Mean) > pitchTol && cepSim < 0.32f)
+        AppendActivePair(pre512, post512);
+
+        // High-pitch / VoxLock over-suppression rescue (on 24 ms phase-aligned pairs):
+        // (a) Absolute post ceiling (< 0.018) + > 12 dB attenuation (< 0.25x) prevents fan-noise backfire when VoxLock outputs clean speech;
+        // (b) CAM++ differential proof (raw >= post + 0.08, or post inaudible < 0.004 & < 0.14x pre);
+        // (c) Zero deadband: while rescue is ON and not exited, keep polling preActiveBuffer every 96 ms even in [0.25, 0.45).
+        bool rescueCurrentlyOn = Volatile.Read(ref _targetRescueBlend) > 0.5f;
+        float rescuePreMin = MathF.Max(0.010f, _preNoiseFloor * 2.8f);
+        bool voxOverSuppressing = _hasDistinctPreSamples &&
+            preRms > rescuePreMin &&
+            postRms < 0.018f &&
+            postRms < preRms * 0.25f;
+        bool rescueExit = _isRejected || postRms >= 0.024f || postRms >= preRms * 0.45f;
+
+        if (rescueExit)
+        {
+            _overSuppressSamples = 0;
+            _samplesSinceRescueEval = 0;
+            if (Volatile.Read(ref _resetEpoch) == currentEpoch)
             {
-                _consecutivePitchMismatch++;
-                if (_consecutivePitchMismatch >= 2 && Volatile.Read(ref _resetEpoch) == currentEpoch)
+                Volatile.Write(ref _targetRescueBlend, 0.0f);
+            }
+        }
+        else if (voxOverSuppressing || rescueCurrentlyOn)
+        {
+            if (voxOverSuppressing)
+            {
+                _overSuppressSamples = Math.Min(ActiveHistoryCapacity, _overSuppressSamples + 512);
+            }
+            _samplesSinceRescueEval += 512;
+
+            bool dueForRescueEval = (_stage2Done || rescueCurrentlyOn) &&
+                ((voxOverSuppressing && _overSuppressSamples == 2560) ||
+                 (_overSuppressSamples >= 2560 && _samplesSinceRescueEval >= 1536) ||
+                 (rescueCurrentlyOn && _samplesSinceRescueEval >= 1536));
+            if (dueForRescueEval)
+            {
+                _samplesSinceRescueEval = 0;
+                int rescueWinLen = voxOverSuppressing
+                    ? Math.Min(_overSuppressSamples, Math.Min(_activeLength, 4096))
+                    : Math.Min(_activeLength, 3584);
+                if (rescueWinLen >= 2560 &&
+                    TryEvaluateRescueWindow(rescueWinLen, profile, out float rawRescueScore, out bool passesDiff))
                 {
-                    Volatile.Write(ref _targetGain, 0.15f);
+                    if (Volatile.Read(ref _resetEpoch) != currentEpoch)
+                    {
+                        return;
+                    }
+
+                    Volatile.Write(ref _lastScore, rawRescueScore);
+                    float rescueThresh = rescueWinLen >= 4096 ? 0.19f : 0.22f;
+                    if (voxOverSuppressing && passesDiff && rawRescueScore >= rescueThresh)
+                    {
+                        _consecutiveMarginalLow = 0;
+                        Volatile.Write(ref _targetRescueBlend, 1.0f);
+                        Volatile.Write(ref _targetGain, 1.0f);
+                    }
+                    else if (rescueCurrentlyOn &&
+                             (rawRescueScore < 0.14f || (!voxOverSuppressing && rawRescueScore < 0.18f) || !passesDiff))
+                    {
+                        Volatile.Write(ref _targetRescueBlend, 0.0f);
+                        if (rawRescueScore < 0.06f && voxOverSuppressing)
+                        {
+                            RejectUtterance(currentEpoch);
+                        }
+                    }
                 }
             }
-            else
-            {
-                _consecutivePitchMismatch = 0;
-            }
         }
 
-        // Stage 1 (160-192 ms): soft transitional ducking only (defers hard reject & LSTM reset to Stage 2).
-        if (!_stage1Done && _activeLength >= 2560)
+        // Stage 0 (64–96 ms pre-screening): only active when VoxLock already attenuated > 18 dB (_usePreVoxProbe)
+        // so normal target speech onset is never falsely ducked by prosody or Tone-3 pitch inflection.
+        if (!_stage1Done && !_isRejected && _usePreVoxProbe && profile.HasPitchProfile)
         {
-            _stage1Done = true;
-            _samplesSinceLastEval = 0;
-
-            int winLen = Math.Min(_activeLength, 3072);
-            if (TryScoreWindow(_activeBuffer.AsSpan(_activeLength - winLen, winLen), profile, out float score))
+            if (!preVoiced)
+            {
+                preVoiced = _embedder.TryAnalyzeVoicedFrame(pre512, out preLogF0, _cepScratch);
+            }
+            if (preVoiced)
             {
                 if (Volatile.Read(ref _resetEpoch) != currentEpoch)
                 {
                     return;
                 }
 
-                Volatile.Write(ref _lastScore, score);
-                _stage1LowScore = score < 0.15f;
-                if (score < 0.10f)
+                float pitchTol = MathF.Max(0.45f, profile.LogF0Std * 3.2f);
+                float cepSim = CampPlusEmbedder.Dot(_cepScratch, profile.Cepstrum16);
+                if (MathF.Abs(preLogF0 - profile.LogF0Mean) > pitchTol && cepSim < 0.28f)
                 {
-                    Volatile.Write(ref _targetGain, 0.15f);
+                    _consecutivePitchMismatch++;
+                    if (_consecutivePitchMismatch >= 2 && Volatile.Read(ref _resetEpoch) == currentEpoch)
+                    {
+                        Volatile.Write(ref _targetGain, 0.35f);
+                    }
                 }
-                else if (score < 0.16f)
+                else
+                {
+                    _consecutivePitchMismatch = 0;
+                }
+            }
+        }
+
+        // Stage 1 (160 ms): early diagnostic only — NEVER duck un-attenuated target speech on 160 ms short windows
+        // (160 ms CAM++ scores dip < 0.16 on 30–65% of real target utterances, which previously swallowed the 2nd character).
+        if (!_stage1Done && _activeLength >= 2560)
+        {
+            _stage1Done = true;
+            _samplesSinceLastEval = 0;
+
+            int winLen = Math.Min(_activeLength, 3072);
+            if (TryScoreActiveWindow(winLen, profile, allowPreVeto: true, preVetoBelow: 0.14f, out float score))
+            {
+                if (Volatile.Read(ref _resetEpoch) != currentEpoch)
+                {
+                    return;
+                }
+
+                _stage1Score = score;
+                _utteranceMaxScore = MathF.Max(_utteranceMaxScore, score);
+                Volatile.Write(ref _lastScore, score);
+                if (_usePreVoxProbe && score < 0.02f)
                 {
                     Volatile.Write(ref _targetGain, 0.35f);
                 }
@@ -1763,22 +2207,123 @@ public sealed class SpeakerVerificationGate : IDisposable
             return;
         }
 
-        // Stage 2 (224-256 ms): decisive two-stage CAM++ confirmation (cutoff <= 256 ms).
-        if (!_stage2Done && _activeLength >= 3584)
+        // Stage 2a (224 ms, or 192 ms when VoxLock already suppressed > 18 dB and Stage 1 was < 0.14):
+        // fast cutoff ONLY for unmistakable impostors; borderline target speech stays at gain=1.0 until Stage 2b/2c.
+        int stage2aTriggerSamples = (_usePreVoxProbe && _stage1Score < 0.14f) ? 3072 : 3584;
+        if (!_stage2aDone && _activeLength >= stage2aTriggerSamples)
         {
-            _stage2Done = true;
+            _stage2aDone = true;
             _samplesSinceLastEval = 0;
 
             int winLen = Math.Min(_activeLength, 4608);
-            if (TryScoreWindow(_activeBuffer.AsSpan(_activeLength - winLen, winLen), profile, out float score))
+            if (TryScoreActiveWindow(winLen, profile, allowPreVeto: true, preVetoBelow: 0.18f, out float score))
             {
                 if (Volatile.Read(ref _resetEpoch) != currentEpoch)
                 {
                     return;
                 }
 
+                _stage2aScore = score;
+                _utteranceMaxScore = MathF.Max(_utteranceMaxScore, score);
                 Volatile.Write(ref _lastScore, score);
-                float rejectThresh = _stage1LowScore ? 0.17f : 0.11f;
+                if (score >= 0.18f)
+                {
+                    _stage2Done = true;
+                    _isRejected = false;
+                    _consecutiveMarginalLow = 0;
+                    Volatile.Write(ref _targetGain, 1.0f);
+                    if (voxOverSuppressing && _overSuppressSamples >= 2560)
+                    {
+                        int rLen = Math.Min(_overSuppressSamples, Math.Min(_activeLength, 4096));
+                        if (TryEvaluateRescueWindow(rLen, profile, out float rawCheck, out bool passesDiff) &&
+                            Volatile.Read(ref _resetEpoch) == currentEpoch &&
+                            passesDiff && rawCheck >= 0.22f)
+                        {
+                            _samplesSinceRescueEval = 0;
+                            Volatile.Write(ref _targetRescueBlend, 1.0f);
+                        }
+                    }
+                }
+                else if ((_usePreVoxProbe && score < 0.15f) ||
+                         (!_usePreVoxProbe && score < 0.055f && _stage1Score < 0.14f && score <= _stage1Score + 0.02f))
+                {
+                    _stage2Done = true;
+                    RejectUtterance(currentEpoch);
+                }
+                else
+                {
+                    Volatile.Write(ref _targetGain, 1.0f);
+                }
+            }
+            return;
+        }
+
+        // Stage 2b (256 ms / 4096 samples): catches un-attenuated impostors within <= 260 ms SLA when score stalls low,
+        // while sparing rising target consonant onsets (s2b >= s1 + 0.040 && s2b >= s2a + 0.015) for Stage 2c confirmation.
+        if (!_stage2Done && !_stage2bDone && _activeLength >= 4096)
+        {
+            _stage2bDone = true;
+            _samplesSinceLastEval = 0;
+
+            if (TryScoreActiveWindow(4096, profile, allowPreVeto: true, preVetoBelow: 0.18f, out float score))
+            {
+                if (Volatile.Read(ref _resetEpoch) != currentEpoch)
+                {
+                    return;
+                }
+
+                _utteranceMaxScore = MathF.Max(_utteranceMaxScore, score);
+                Volatile.Write(ref _lastScore, score);
+                bool risingTarget = score >= _stage1Score + 0.040f && score >= _stage2aScore + 0.015f;
+                if (score >= 0.18f)
+                {
+                    _stage2Done = true;
+                    _isRejected = false;
+                    _consecutiveMarginalLow = 0;
+                    Volatile.Write(ref _targetGain, 1.0f);
+                    if (voxOverSuppressing && _overSuppressSamples >= 2560)
+                    {
+                        int rLen = Math.Min(_overSuppressSamples, Math.Min(_activeLength, 4096));
+                        if (TryEvaluateRescueWindow(rLen, profile, out float rawCheck, out bool passesDiff) &&
+                            Volatile.Read(ref _resetEpoch) == currentEpoch &&
+                            passesDiff && rawCheck >= 0.19f)
+                        {
+                            _samplesSinceRescueEval = 0;
+                            Volatile.Write(ref _targetRescueBlend, 1.0f);
+                        }
+                    }
+                }
+                else if ((_usePreVoxProbe && score < 0.15f) ||
+                         (!_usePreVoxProbe && !risingTarget && score < 0.125f && _stage1Score < 0.14f))
+                {
+                    _stage2Done = true;
+                    RejectUtterance(currentEpoch);
+                }
+                else
+                {
+                    Volatile.Write(ref _targetGain, 1.0f);
+                }
+            }
+            return;
+        }
+
+        // Stage 2c (320 ms): final high-confidence decision for rising/borderline utterances.
+        if (!_stage2Done && _activeLength >= 5120)
+        {
+            _stage2Done = true;
+            _samplesSinceLastEval = 0;
+
+            int winLen = Math.Min(_activeLength, 5632);
+            if (TryScoreActiveWindow(winLen, profile, allowPreVeto: true, preVetoBelow: 0.18f, out float score))
+            {
+                if (Volatile.Read(ref _resetEpoch) != currentEpoch)
+                {
+                    return;
+                }
+
+                _utteranceMaxScore = MathF.Max(_utteranceMaxScore, score);
+                Volatile.Write(ref _lastScore, score);
+                float rejectThresh = _usePreVoxProbe ? 0.15f : 0.13f;
                 if (score < rejectThresh)
                 {
                     RejectUtterance(currentEpoch);
@@ -1788,12 +2333,23 @@ public sealed class SpeakerVerificationGate : IDisposable
                     _isRejected = false;
                     _consecutiveMarginalLow = 0;
                     Volatile.Write(ref _targetGain, 1.0f);
+                    if (voxOverSuppressing && _overSuppressSamples >= 3584)
+                    {
+                        int rLen = Math.Min(_overSuppressSamples, Math.Min(_activeLength, 5632));
+                        if (TryEvaluateRescueWindow(rLen, profile, out float rawCheck, out bool passesDiff) &&
+                            Volatile.Read(ref _resetEpoch) == currentEpoch &&
+                            passesDiff && rawCheck >= 0.19f)
+                        {
+                            _samplesSinceRescueEval = 0;
+                            Volatile.Write(ref _targetRescueBlend, 1.0f);
+                        }
+                    }
                 }
             }
             return;
         }
 
-        // Stage 3 (>= 320 ms): periodic evaluation (steady-state protection 160 ms, rejected takeover polling 96 ms).
+        // Stage 3 (>= 352 ms): periodic evaluation (steady-state protection 160 ms, rejected takeover polling 96 ms).
         int evalStride = _isRejected ? 1536 : 2560;
         if (_stage2Done && _samplesSinceLastEval >= evalStride)
         {
@@ -1801,20 +2357,33 @@ public sealed class SpeakerVerificationGate : IDisposable
 
             if (!_isRejected)
             {
+                if (Volatile.Read(ref _targetRescueBlend) > 0.5f && voxOverSuppressing)
+                {
+                    // High-pitch rescue polling (96 ms on pure pre-VoxLock window) is actively verifying the speaker.
+                    return;
+                }
+
+                // Bounded soft-tail guard: protect up to 2 consecutive Stage-3 cycles (~320 ms) of a fading sentence-final
+                // syllable ONLY after high-confidence target confirmation (>= 0.28), then resume normal judgment so quiet
+                // non-target takeovers can never permanently bypass Stage 3.
+                bool rawSoftTail = !_usePreVoxProbe && (probeRms < 0.004f || probeRms < _utterancePeakRms * 0.12f);
+                bool isSoftTail = rawSoftTail && _utteranceMaxScore >= 0.28f && _consecutiveSoftTailSkips < 2;
                 int winLen = Math.Min(_activeLength, 10240);
-                if (TryScoreWindow(_activeBuffer.AsSpan(_activeLength - winLen, winLen), profile, out float score))
+                if (TryScoreActiveWindow(winLen, profile, allowPreVeto: true, preVetoBelow: 0.16f, out float score))
                 {
                     if (Volatile.Read(ref _resetEpoch) != currentEpoch)
                     {
                         return;
                     }
 
+                    _utteranceMaxScore = MathF.Max(_utteranceMaxScore, score);
                     Volatile.Write(ref _lastScore, score);
-                    if (score < 0.09f)
+                    float singleShotThresh = _usePreVoxProbe ? 0.06f : 0.02f;
+                    if (!isSoftTail && score < singleShotThresh)
                     {
                         RejectUtterance(currentEpoch);
                     }
-                    else if (score < 0.19f)
+                    else if (!isSoftTail && score < 0.14f)
                     {
                         _consecutiveMarginalLow++;
                         if (_consecutiveMarginalLow >= 2)
@@ -1824,7 +2393,18 @@ public sealed class SpeakerVerificationGate : IDisposable
                     }
                     else
                     {
-                        _consecutiveMarginalLow = 0;
+                        if (isSoftTail && score < 0.14f)
+                        {
+                            _consecutiveSoftTailSkips++;
+                        }
+                        else
+                        {
+                            _consecutiveSoftTailSkips = 0;
+                        }
+                        if (score >= 0.14f)
+                        {
+                            _consecutiveMarginalLow = 0;
+                        }
                         Volatile.Write(ref _targetGain, 1.0f);
                     }
                 }
@@ -1832,15 +2412,17 @@ public sealed class SpeakerVerificationGate : IDisposable
             else
             {
                 // Fast, low-CPU takeover recovery when Male A speaks over an already-rejected Male B:
-                // Run a single 256 ms (4096-sample) probe every 96 ms (~4.5 ms CPU); only run the 640 ms
-                // confirmation window when 256 ms shows candidate target energy (>= 0.16) or every 3rd poll (~288 ms).
+                // Run a single 256 ms (4096-sample) probe every 96 ms (~4.5 ms CPU); only run the 640 ms window when
+                // s256 >= 0.16 or every 3rd poll (288 ms). Noisy-room preS640 fallback only runs when VoxLock is actively
+                // stripping ambient noise (preWinRms > 1.25 * postWinRms) and requires >= 0.29 or (>= 0.26 && +0.08 diff)
+                // so leaked same-pitch impostors (pre ≈ post) can never downgrade the 640 ms recovery threshold.
                 _rejectedPollIndex++;
                 float bestRecoveryScore = -1f;
                 bool recover = false;
                 float s256 = -1f;
 
                 if (_activeLength >= 4096 &&
-                    TryScoreWindow(_activeBuffer.AsSpan(_activeLength - 4096, 4096), profile, out s256))
+                    TryScoreActiveWindow(4096, profile, allowPreVeto: false, preVetoBelow: 0f, out s256))
                 {
                     if (Volatile.Read(ref _resetEpoch) != currentEpoch)
                     {
@@ -1868,7 +2450,7 @@ public sealed class SpeakerVerificationGate : IDisposable
 
                 if (!recover && _activeLength >= 10240 &&
                     (s256 >= 0.16f || (_rejectedPollIndex % 3) == 0) &&
-                    TryScoreWindow(_activeBuffer.AsSpan(_activeLength - 10240, 10240), profile, out float s640))
+                    TryScoreActiveWindow(10240, profile, allowPreVeto: false, preVetoBelow: 0f, out float s640))
                 {
                     if (Volatile.Read(ref _resetEpoch) != currentEpoch)
                     {
@@ -1876,9 +2458,30 @@ public sealed class SpeakerVerificationGate : IDisposable
                     }
 
                     bestRecoveryScore = MathF.Max(bestRecoveryScore, s640);
-                    if (s640 >= 0.30f)
+                    if (s640 >= 0.29f)
                     {
                         recover = true;
+                    }
+                    else if (!_usePreVoxProbe && _hasDistinctPreSamples && s640 >= 0.11f)
+                    {
+                        ReadOnlySpan<float> preSlice640 = _preActiveBuffer.AsSpan(_activeLength - 10240, 10240);
+                        ReadOnlySpan<float> postSlice640 = _postActiveBuffer.AsSpan(_activeLength - 10240, 10240);
+                        float preWinRms = CampPlusEmbedder.ComputeRms(preSlice640);
+                        float postWinRms = CampPlusEmbedder.ComputeRms(postSlice640);
+                        if (preWinRms > postWinRms * 1.25f &&
+                            TryScoreWindow(preSlice640, profile, out float preS640))
+                        {
+                            if (Volatile.Read(ref _resetEpoch) != currentEpoch)
+                            {
+                                return;
+                            }
+
+                            if (preS640 >= 0.29f || (preS640 >= 0.26f && preS640 >= s640 + 0.08f))
+                            {
+                                bestRecoveryScore = MathF.Max(bestRecoveryScore, preS640);
+                                recover = true;
+                            }
+                        }
                     }
                 }
 
@@ -1897,11 +2500,26 @@ public sealed class SpeakerVerificationGate : IDisposable
                     _isRejected = false;
                     _consecutiveMarginalLow = 0;
                     _consecutivePitchMismatch = 0;
+                    _consecutiveSoftTailSkips = 0;
                     _samplesSinceRejectedLstmReset = 0;
                     _initialRejectedLstmResetDone = false;
                     _rejectedPollIndex = 0;
                     _consecutiveRecoveryHits = 0;
+                    _utteranceMaxScore = MathF.Max(_utteranceMaxScore, bestRecoveryScore);
                     Volatile.Write(ref _targetGain, 1.0f);
+                    if (voxOverSuppressing && _activeLength >= 2560)
+                    {
+                        int rLen = Math.Min(_overSuppressSamples >= 2560 ? _overSuppressSamples : _activeLength, Math.Min(_activeLength, 4096));
+                        if (rLen >= 2560 &&
+                            TryEvaluateRescueWindow(rLen, profile, out float rawCheck, out bool passesDiff) &&
+                            Volatile.Read(ref _resetEpoch) == currentEpoch &&
+                            passesDiff && rawCheck >= 0.20f)
+                        {
+                            _overSuppressSamples = Math.Max(_overSuppressSamples, rLen);
+                            _samplesSinceRescueEval = 0;
+                            Volatile.Write(ref _targetRescueBlend, 1.0f);
+                        }
+                    }
                 }
                 else
                 {
@@ -1918,6 +2536,45 @@ public sealed class SpeakerVerificationGate : IDisposable
         }
     }
 
+    private bool TryEvaluateRescueWindow(
+        int rescueWinLen,
+        SpeakerVerificationProfile profile,
+        out float rawScore,
+        out bool passesDiff)
+    {
+        rawScore = 0f;
+        passesDiff = false;
+        int len = Math.Min(_activeLength, rescueWinLen);
+        if (len < 2560)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<float> preSlice = _preActiveBuffer.AsSpan(_activeLength - len, len);
+        ReadOnlySpan<float> postSlice = _postActiveBuffer.AsSpan(_activeLength - len, len);
+        if (!TryScoreWindow(preSlice, profile, out rawScore))
+        {
+            return false;
+        }
+
+        float postWinRms = CampPlusEmbedder.ComputeRms(postSlice);
+        float preWinRms = CampPlusEmbedder.ComputeRms(preSlice);
+        if (postWinRms < 0.004f && postWinRms < preWinRms * 0.14f)
+        {
+            // Post-VoxLock is essentially inaudible (< -48 dBFS and > 17 dB attenuated).
+            passesDiff = true;
+            return true;
+        }
+
+        if (TryScoreWindow(postSlice, profile, out float postScore))
+        {
+            passesDiff = rawScore >= postScore + 0.08f;
+            return true;
+        }
+
+        return false;
+    }
+
     private void RejectUtterance(int currentEpoch)
     {
         if (Volatile.Read(ref _resetEpoch) != currentEpoch)
@@ -1927,11 +2584,50 @@ public sealed class SpeakerVerificationGate : IDisposable
 
         _isRejected = true;
         _consecutiveMarginalLow = 0;
+        _consecutiveSoftTailSkips = 0;
         _samplesSinceRejectedLstmReset = 0;
         _initialRejectedLstmResetDone = false;
         _rejectedPollIndex = 0;
         _consecutiveRecoveryHits = 0;
+        _overSuppressSamples = 0;
+        _samplesSinceRescueEval = 0;
+        Volatile.Write(ref _targetRescueBlend, 0.0f);
         Volatile.Write(ref _targetGain, 0.0f);
+    }
+
+    private bool TryScoreActiveWindow(
+        int windowSamples,
+        SpeakerVerificationProfile profile,
+        bool allowPreVeto,
+        float preVetoBelow,
+        out float score)
+    {
+        score = 0f;
+        int winLen = Math.Min(_activeLength, windowSamples);
+        if (winLen <= 0)
+        {
+            return false;
+        }
+
+        int start = _activeLength - winLen;
+        if (_usePreVoxProbe)
+        {
+            return TryScoreWindow(_preActiveBuffer.AsSpan(start, winLen), profile, out score);
+        }
+
+        if (!TryScoreWindow(_postActiveBuffer.AsSpan(start, winLen), profile, out float postScore))
+        {
+            return false;
+        }
+
+        score = postScore;
+        if (allowPreVeto && _hasDistinctPreSamples && postScore < preVetoBelow &&
+            TryScoreWindow(_preActiveBuffer.AsSpan(start, winLen), profile, out float preScore))
+        {
+            score = MathF.Max(postScore, preScore);
+        }
+
+        return true;
     }
 
     private bool TryScoreWindow(

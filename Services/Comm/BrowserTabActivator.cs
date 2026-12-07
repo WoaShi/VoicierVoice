@@ -86,12 +86,75 @@ public static class BrowserTabActivator
 
     internal static int InputStructSize => Marshal.SizeOf<NativeMethods.INPUT>();
 
-    public static bool TryOpenInternalBrowserUrl(string? browserExecutablePath, string internalUrl)
+    private static int _internalUrlOpenInFlight;
+
+    private static readonly string[] AllowedInternalUrlSchemes =
+    [
+        "edge://",
+        "chrome://",
+        "brave://",
+        "vivaldi://",
+        "opera://"
+    ];
+
+    private static bool IsValidInternalBrowserUrl(string url)
     {
-        if (string.IsNullOrWhiteSpace(internalUrl))
+        if (string.IsNullOrWhiteSpace(url) || url.Length > 256)
         {
             return false;
         }
+
+        bool allowedScheme = false;
+        for (int i = 0; i < AllowedInternalUrlSchemes.Length; i++)
+        {
+            if (url.StartsWith(AllowedInternalUrlSchemes[i], StringComparison.OrdinalIgnoreCase))
+            {
+                allowedScheme = true;
+                break;
+            }
+        }
+
+        if (!allowedScheme)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < url.Length; i++)
+        {
+            if (char.IsControl(url[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static bool TryOpenInternalBrowserUrl(string? browserExecutablePath, string internalUrl)
+    {
+        string trimmedUrl = internalUrl?.Trim() ?? string.Empty;
+        if (!IsValidInternalBrowserUrl(trimmedUrl))
+        {
+            return false;
+        }
+
+        if (Interlocked.CompareExchange(ref _internalUrlOpenInFlight, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryOpenInternalBrowserUrlCore(browserExecutablePath, trimmedUrl);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _internalUrlOpenInFlight, 0);
+        }
+    }
+
+    private static bool TryOpenInternalBrowserUrlCore(string? browserExecutablePath, string internalUrl)
+    {
 
         string? targetProcName = !string.IsNullOrWhiteSpace(browserExecutablePath)
             ? Path.GetFileNameWithoutExtension(browserExecutablePath)
@@ -136,14 +199,16 @@ public static class BrowserTabActivator
         {
             hwnd = matchingWindows[0].Hwnd;
         }
-        else if (!string.IsNullOrWhiteSpace(browserExecutablePath) && File.Exists(browserExecutablePath))
+        else if (!string.IsNullOrWhiteSpace(browserExecutablePath) &&
+                 browserExecutablePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                 File.Exists(browserExecutablePath))
         {
             try
             {
                 using Process? _ = Process.Start(new ProcessStartInfo
                 {
                     FileName = browserExecutablePath,
-                    UseShellExecute = true
+                    UseShellExecute = false
                 });
                 openedNewWindow = true;
 
@@ -181,7 +246,10 @@ public static class BrowserTabActivator
             {
                 return false;
             }
-            SendCtrlKeyCombo(NativeMethods.VkT);
+            if (!SendCtrlKeyCombo(NativeMethods.VkT))
+            {
+                return false;
+            }
             Thread.Sleep(200);
         }
 
@@ -189,7 +257,10 @@ public static class BrowserTabActivator
         {
             return false;
         }
-        SendCtrlKeyCombo(NativeMethods.VkL);
+        if (!SendCtrlKeyCombo(NativeMethods.VkL))
+        {
+            return false;
+        }
         Thread.Sleep(100);
 
         if (NativeMethods.GetForegroundWindow() != hwnd)
@@ -197,15 +268,17 @@ public static class BrowserTabActivator
             return false;
         }
 
-        SendUnicodeString(internalUrl);
+        if (!SendUnicodeString(internalUrl))
+        {
+            return false;
+        }
         Thread.Sleep(60);
 
         if (NativeMethods.GetForegroundWindow() != hwnd)
         {
             return false;
         }
-        SendVirtualKey(NativeMethods.VkReturn);
-        return true;
+        return SendVirtualKey(NativeMethods.VkReturn);
     }
 
     private static bool IsExtensionsTabTitle(string? text)
@@ -358,7 +431,7 @@ public static class BrowserTabActivator
         return false;
     }
 
-    private static void SendCtrlKeyCombo(ushort vkKey)
+    private static bool SendCtrlKeyCombo(ushort vkKey)
     {
         NativeMethods.INPUT[] inputs =
         [
@@ -367,24 +440,24 @@ public static class BrowserTabActivator
             CreateKeyInput(vkKey, 0, NativeMethods.KeyeventfKeyup),
             CreateKeyInput(NativeMethods.VkControl, 0, NativeMethods.KeyeventfKeyup)
         ];
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+        return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>()) == inputs.Length;
     }
 
-    private static void SendVirtualKey(ushort vkKey)
+    private static bool SendVirtualKey(ushort vkKey)
     {
         NativeMethods.INPUT[] inputs =
         [
             CreateKeyInput(vkKey, 0, 0),
             CreateKeyInput(vkKey, 0, NativeMethods.KeyeventfKeyup)
         ];
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+        return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>()) == inputs.Length;
     }
 
-    private static void SendUnicodeString(string text)
+    private static bool SendUnicodeString(string text)
     {
         if (string.IsNullOrEmpty(text))
         {
-            return;
+            return true;
         }
 
         var inputs = new NativeMethods.INPUT[text.Length * 2];
@@ -395,7 +468,7 @@ public static class BrowserTabActivator
             inputs[i * 2 + 1] = CreateKeyInput(0, ch, NativeMethods.KeyeventfUnicode | NativeMethods.KeyeventfKeyup);
         }
 
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+        return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>()) == inputs.Length;
     }
 
     private static NativeMethods.INPUT CreateKeyInput(ushort wVk, ushort wScan, uint dwFlags) => new()

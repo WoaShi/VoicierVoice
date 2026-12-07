@@ -1116,11 +1116,19 @@ public sealed partial class VoiceCommViewModel : ObservableObject, IDisposable
         NotifyBrowserSetupFlags();
     }
 
+    private int _selectedBrowserRefreshPending;
+
     private void RefreshSelectedBrowserStatusAsync()
     {
         CommBrowserCardViewModel? targetVm = SelectedBrowser;
-        if (_disposed || targetVm is null || Interlocked.CompareExchange(ref _selectedBrowserRefreshInFlight, 1, 0) != 0)
+        if (_disposed || targetVm is null)
         {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _selectedBrowserRefreshInFlight, 1, 0) != 0)
+        {
+            Interlocked.Exchange(ref _selectedBrowserRefreshPending, 1);
             return;
         }
 
@@ -1165,9 +1173,17 @@ public sealed partial class VoiceCommViewModel : ObservableObject, IDisposable
                     NotifyBrowserSetupFlags();
                 });
             }
+            catch
+            {
+                // Ignore transient filesystem errors during background browser status probing.
+            }
             finally
             {
                 Interlocked.Exchange(ref _selectedBrowserRefreshInFlight, 0);
+                if (!_disposed && Interlocked.Exchange(ref _selectedBrowserRefreshPending, 0) != 0)
+                {
+                    _dispatcher.BeginInvoke(DispatcherPriority.DataBind, RefreshSelectedBrowserStatusAsync);
+                }
             }
         });
     }
@@ -1460,8 +1476,14 @@ public sealed partial class VoiceCommViewModel : ObservableObject, IDisposable
             ? AppStrings.Current.VoiceCommChannelDefaultName
             : state.ChannelName;
 
-        // Reconcile Speakers collection smoothly in-place so slider drags & toggles don't lose focus
-        var incomingByKey = state.Speakers.ToDictionary(s => s.TrackKey, StringComparer.Ordinal);
+        // Reconcile Speakers collection smoothly in-place so slider drags & toggles don't lose focus.
+        // Deduplicate by TrackKey with indexer assignment so duplicate DOM keys can never throw ArgumentException.
+        var incomingByKey = new Dictionary<string, CommSpeakerSnapshot>(state.Speakers.Count, StringComparer.Ordinal);
+        foreach (CommSpeakerSnapshot snap in state.Speakers)
+        {
+            incomingByKey[snap.TrackKey] = snap;
+        }
+
         for (int i = Speakers.Count - 1; i >= 0; i--)
         {
             if (!incomingByKey.ContainsKey(Speakers[i].TrackKey))
@@ -1476,7 +1498,7 @@ public sealed partial class VoiceCommViewModel : ObservableObject, IDisposable
             existingByKey[vm.TrackKey] = vm;
         }
 
-        foreach (CommSpeakerSnapshot snap in state.Speakers)
+        foreach (CommSpeakerSnapshot snap in incomingByKey.Values)
         {
             if (existingByKey.TryGetValue(snap.TrackKey, out CommSpeakerItemViewModel? existing))
             {
@@ -1484,7 +1506,9 @@ public sealed partial class VoiceCommViewModel : ObservableObject, IDisposable
             }
             else
             {
-                Speakers.Add(new CommSpeakerItemViewModel(_commService, snap));
+                var added = new CommSpeakerItemViewModel(_commService, snap);
+                existingByKey[snap.TrackKey] = added;
+                Speakers.Add(added);
             }
         }
 

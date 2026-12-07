@@ -65,12 +65,14 @@ public sealed class ModelManifest
     /// </summary>
     public ModelEntry? FindByFilename(string filename)
     {
-        if (string.IsNullOrWhiteSpace(filename))
+        if (string.IsNullOrWhiteSpace(filename) || Models is null)
         {
             return null;
         }
 
         return Models.FirstOrDefault(m =>
+            m is not null &&
+            !string.IsNullOrEmpty(m.Filename) &&
             string.Equals(m.Filename, filename, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -79,13 +81,15 @@ public sealed class ModelManifest
     /// </summary>
     public ModelEntry? FindByPath(string relativePath)
     {
-        if (string.IsNullOrWhiteSpace(relativePath))
+        if (string.IsNullOrWhiteSpace(relativePath) || Models is null)
         {
             return null;
         }
 
         string normalized = relativePath.Replace('\\', '/');
         return Models.FirstOrDefault(m =>
+            m is not null &&
+            !string.IsNullOrEmpty(m.Path) &&
             string.Equals(m.Path.Replace('\\', '/'), normalized, StringComparison.OrdinalIgnoreCase));
     }
 }
@@ -127,10 +131,29 @@ public sealed class ModelEntry
     /// </summary>
     public string ResolveFullPath(string? baseDirectory = null)
     {
+        if (string.IsNullOrWhiteSpace(Path))
+        {
+            throw new InvalidDataException($"Model entry '{Filename}' has an empty path.");
+        }
+
         string root = string.IsNullOrWhiteSpace(baseDirectory) ? AppContext.BaseDirectory : baseDirectory;
         string osRelative = Path.Replace('/', System.IO.Path.DirectorySeparatorChar)
                                 .Replace('\\', System.IO.Path.DirectorySeparatorChar);
-        return System.IO.Path.GetFullPath(System.IO.Path.Combine(root, osRelative));
+        if (System.IO.Path.IsPathRooted(osRelative))
+        {
+            throw new InvalidDataException($"Model entry '{Filename}' must use a relative path inside the models root.");
+        }
+
+        string rootFull = System.IO.Path.GetFullPath(root);
+        char sep = System.IO.Path.DirectorySeparatorChar;
+        string rootWithSep = rootFull.EndsWith(sep) ? rootFull : rootFull + sep;
+        string fullPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(rootFull, osRelative));
+        if (!fullPath.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException($"Model entry '{Filename}' path escapes the models root directory.");
+        }
+
+        return fullPath;
     }
 
     /// <summary>
@@ -259,13 +282,29 @@ public sealed class TensorDimensionJsonConverter : JsonConverter<TensorDimension
 {
     public override TensorDimension Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        return reader.TokenType switch
+        switch (reader.TokenType)
         {
-            JsonTokenType.Number => TensorDimension.FromStatic(reader.GetInt64()),
-            JsonTokenType.String => TensorDimension.FromSymbolic(reader.GetString() ?? string.Empty),
-            JsonTokenType.Null => TensorDimension.DynamicUnknown(),
-            _ => throw new JsonException($"Unexpected token {reader.TokenType} for tensor dimension.")
-        };
+            case JsonTokenType.Number:
+                if (!reader.TryGetInt64(out long staticDim))
+                {
+                    throw new JsonException("Tensor dimension number must be a 64-bit integer.");
+                }
+                if (staticDim > 0)
+                {
+                    return TensorDimension.FromStatic(staticDim);
+                }
+                if (staticDim == -1)
+                {
+                    return TensorDimension.DynamicUnknown();
+                }
+                throw new JsonException($"Invalid tensor dimension value {staticDim}.");
+            case JsonTokenType.String:
+                return TensorDimension.FromSymbolic(reader.GetString() ?? string.Empty);
+            case JsonTokenType.Null:
+                return TensorDimension.DynamicUnknown();
+            default:
+                throw new JsonException($"Unexpected token {reader.TokenType} for tensor dimension.");
+        }
     }
 
     public override void Write(Utf8JsonWriter writer, TensorDimension value, JsonSerializerOptions options)

@@ -184,7 +184,8 @@ public sealed class SileroVadStage : IAudioFilterStage
 
     private void TryBuildIoBindingsLocked()
     {
-        if (_sessionResult is null || _ortInput is null || _ortStateA is null || _ortStateB is null || _ortSampleRate is null || _ortOutputProb is null)
+        if (_sessionResult is null || _sessionResult.ActiveBackend != ComputeBackend.Cpu ||
+            _ortInput is null || _ortStateA is null || _ortStateB is null || _ortSampleRate is null || _ortOutputProb is null)
         {
             return;
         }

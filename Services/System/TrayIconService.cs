@@ -46,6 +46,8 @@ public sealed class TrayIconService : IDisposable
     private readonly uint _taskbarCreatedMsg;
     private readonly IntPtr _idleIconHandle;
     private readonly IntPtr _activeIconHandle;
+    private IntPtr _hwnd;
+    private int _crashIconRemoved;
 
     private string _tooltipText = AppStrings.Current.TrayReadyTip;
     private string? _lastStatusText;
@@ -54,7 +56,7 @@ public sealed class TrayIconService : IDisposable
     private bool _hasAppliedStatus;
     private bool _isRunning;
     private bool _iconAdded;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public TrayIconService()
     {
@@ -69,30 +71,80 @@ public sealed class TrayIconService : IDisposable
         {
             _activeIconHandle = CreateMicrophoneBadgeIcon(active: true);
         }
-        _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
 
-        var parameters = new HwndSourceParameters("VoicierVoiceTrayMessageWindow")
+        try
         {
-            Width = 0,
-            Height = 0,
-            WindowStyle = 0,
-            ExtendedWindowStyle = 0,
-            ParentWindow = IntPtr.Zero
-        };
+            _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
 
-        _messageWindow = new HwndSource(parameters);
-        _messageWindow.AddHook(WndProc);
-        if (_taskbarCreatedMsg != 0 && _messageWindow.Handle != IntPtr.Zero)
+            var parameters = new HwndSourceParameters("VoicierVoiceTrayMessageWindow")
+            {
+                Width = 0,
+                Height = 0,
+                WindowStyle = 0,
+                ExtendedWindowStyle = 0,
+                ParentWindow = IntPtr.Zero
+            };
+
+            _messageWindow = new HwndSource(parameters);
+            Volatile.Write(ref _hwnd, _messageWindow.Handle);
+            _messageWindow.AddHook(WndProc);
+            if (_taskbarCreatedMsg != 0 && _messageWindow.Handle != IntPtr.Zero)
+            {
+                // Allow TaskbarCreated broadcast from Explorer even if VoicierVoice runs elevated (UIPI).
+                _ = NativeMethods.ChangeWindowMessageFilterEx(
+                    _messageWindow.Handle,
+                    _taskbarCreatedMsg,
+                    NativeMethods.MsgfltAllow,
+                    IntPtr.Zero);
+            }
+
+            AddTrayIcon();
+        }
+        catch
         {
-            // Allow TaskbarCreated broadcast from Explorer even if VoicierVoice runs elevated (UIPI).
-            _ = NativeMethods.ChangeWindowMessageFilterEx(
-                _messageWindow.Handle,
-                _taskbarCreatedMsg,
-                NativeMethods.MsgfltAllow,
-                IntPtr.Zero);
+            if (_idleIconHandle != IntPtr.Zero)
+            {
+                NativeMethods.DestroyIcon(_idleIconHandle);
+            }
+            if (_activeIconHandle != IntPtr.Zero)
+            {
+                NativeMethods.DestroyIcon(_activeIconHandle);
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe best-effort tray icon removal for fatal crash handlers (including non-UI threads).
+    /// Avoids touching WPF <see cref="HwndSource"/> by using the cached native HWND directly.
+    /// </summary>
+    public void TryRemoveTrayIconOnCrash()
+    {
+        if (Interlocked.Exchange(ref _crashIconRemoved, 1) != 0)
+        {
+            return;
         }
 
-        AddTrayIcon();
+        IntPtr hwnd = Volatile.Read(ref _hwnd);
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            var data = new NativeMethods.NotifyIconData
+            {
+                cbSize = Marshal.SizeOf<NativeMethods.NotifyIconData>(),
+                hWnd = hwnd,
+                uID = TrayIconId
+            };
+            NativeMethods.Shell_NotifyIconW(NimDelete, ref data);
+        }
+        catch
+        {
+            // Best-effort crash cleanup.
+        }
     }
 
     public event EventHandler? ShowWindowRequested;
@@ -262,7 +314,15 @@ public sealed class TrayIconService : IDisposable
                 _messageWindow.Handle,
                 IntPtr.Zero);
 
-            NativeMethods.PostMessageW(_messageWindow.Handle, WmNull, IntPtr.Zero, IntPtr.Zero);
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_messageWindow.Handle != IntPtr.Zero)
+            {
+                NativeMethods.PostMessageW(_messageWindow.Handle, WmNull, IntPtr.Zero, IntPtr.Zero);
+            }
 
             switch (selected)
             {
@@ -569,6 +629,8 @@ public sealed class TrayIconService : IDisposable
         }
 
         _disposed = true;
+        Interlocked.Exchange(ref _crashIconRemoved, 1);
+        Volatile.Write(ref _hwnd, IntPtr.Zero);
 
         if (_iconAdded && _messageWindow.Handle != IntPtr.Zero)
         {

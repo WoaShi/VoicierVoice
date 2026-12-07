@@ -439,6 +439,12 @@ public sealed class CpuAffinityManager
 
             try
             {
+                // Guard against Windows global TID recycling: never alter priority or affinity of another process's thread.
+                if (NativeMethods.GetProcessIdOfThread(hThread) != (uint)Environment.ProcessId)
+                {
+                    continue;
+                }
+
                 bool prioritySet = NativeMethods.SetThreadPriority(hThread, win32Priority);
                 TryDisableThreadPowerThrottling(hThread);
 
@@ -1127,6 +1133,9 @@ public sealed class CpuAffinityManager
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr OpenThread(uint dwDesiredAccess, bool bInheritHandle, uint dwThreadId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint GetProcessIdOfThread(IntPtr thread);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

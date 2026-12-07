@@ -1,10 +1,13 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Threading;
 using NAudio.Wave;
@@ -787,6 +790,7 @@ public static class SelfTestRunner
             }
 
             await VerifyVoiceCommSubsystemAsync(Log, cancellationToken);
+            await VerifyAuditSecurityAndRegressionFixesAsync(Log, cancellationToken);
 
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -1415,10 +1419,23 @@ public static class SelfTestRunner
             }
 
             using var http = new HttpClient();
-            string script1 = await http.GetStringAsync(url, cancellationToken);
+            using HttpResponseMessage resp1 = await http.GetAsync(url, cancellationToken);
+            resp1.EnsureSuccessStatusCode();
+            string script1 = await resp1.Content.ReadAsStringAsync(cancellationToken);
+            if (!resp1.Headers.TryGetValues("Cross-Origin-Resource-Policy", out var corpVals) ||
+                !corpVals.Any(v => string.Equals(v, "same-origin", StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException("UserscriptHttpInstallerService missing Cross-Origin-Resource-Policy: same-origin header.");
+            }
             string script2 = await http.GetStringAsync(url, cancellationToken);
             if (!script1.Contains("// ==UserScript==", StringComparison.Ordinal) ||
-                !script1.Contains("@version      1.8.0", StringComparison.Ordinal) ||
+                !script1.Contains("@version      1.9.0", StringComparison.Ordinal) ||
+                !script1.Contains("@noframes", StringComparison.Ordinal) ||
+                !script1.Contains("pcSdpMaps", StringComparison.Ordinal) ||
+                !script1.Contains("origMutedDesc", StringComparison.Ordinal) ||
+                !script1.Contains("activeKookVoiceSockets", StringComparison.Ordinal) ||
+                !script1.Contains("escapeCssAttrValue", StringComparison.Ordinal) ||
+                !script1.Contains("Reflect.construct", StringComparison.Ordinal) ||
                 !script1.Contains("hasActiveVoicePeerConnection", StringComparison.Ordinal) ||
                 !script1.Contains("createMediaStreamSource", StringComparison.Ordinal) ||
                 !script1.Contains("_originMediaStreamTrack", StringComparison.Ordinal) ||
@@ -1442,9 +1459,24 @@ public static class SelfTestRunner
                 !script1.Contains(BrowserDiscoveryService.UserscriptMarker, StringComparison.Ordinal) ||
                 script1.Length != script2.Length)
             {
-                throw new InvalidOperationException("Userscript HTTP installer did not return valid v1.8.0 .user.js content.");
+                throw new InvalidOperationException("Userscript HTTP installer did not return valid v1.9.0 .user.js content.");
             }
-            log($"[PASS] UserscriptHttpInstallerService verified (port={installer.Port}, {script1.Length} chars, repeated GET ok)");
+
+            // Verify non-nonce root path returns 404 and spoofed Host header returns 403 (M-10).
+            using HttpResponseMessage rootResp = await http.GetAsync($"http://127.0.0.1:{installer.Port}/", cancellationToken);
+            if (rootResp.StatusCode != HttpStatusCode.NotFound)
+            {
+                throw new InvalidOperationException($"Expected 404 for non-nonce root path, got {(int)rootResp.StatusCode}.");
+            }
+
+            using var spoofHostReq = new HttpRequestMessage(HttpMethod.Get, url);
+            spoofHostReq.Headers.Host = "evil.example";
+            using HttpResponseMessage spoofHostResp = await http.SendAsync(spoofHostReq, cancellationToken);
+            if (spoofHostResp.StatusCode != HttpStatusCode.Forbidden)
+            {
+                throw new InvalidOperationException($"Expected 403 for spoofed Host header, got {(int)spoofHostResp.StatusCode}.");
+            }
+            log($"[PASS] UserscriptHttpInstallerService verified (port={installer.Port}, {script1.Length} chars, v1.9.0 + CORP + nonce + Host gate ok)");
         }
 
         // C. Local WebSocket bridge + per-speaker track DSP & mixer check (isolated ephemeral port)
@@ -1711,6 +1743,23 @@ public static class SelfTestRunner
                     throw new InvalidOperationException("Speaker voiceprint recording modified user_raw_voice.wav!");
                 }
 
+                // Verify normal end-of-sentence packet stop (DTX) draining _outputPlaybackRing does NOT falsely increment
+                // _playbackUnderrunCount or inflate _adaptivePlaybackCushionMs (Audit #5 regression check).
+                long underrunsBeforeDtx = friendCtx.PlaybackUnderrunCountForTest;
+                int cushionBeforeDtx = friendCtx.AdaptivePlaybackCushionMsForTest;
+                float[] dtxDrain = new float[960];
+                for (int d = 0; d < 16; d++)
+                {
+                    friendCtx.ReadPlaybackSamples(dtxDrain);
+                    await Task.Delay(10, cancellationToken);
+                }
+                if (friendCtx.PlaybackUnderrunCountForTest != underrunsBeforeDtx ||
+                    friendCtx.AdaptivePlaybackCushionMsForTest > cushionBeforeDtx)
+                {
+                    throw new InvalidOperationException(
+                        $"Normal end-of-sentence DTX drain falsely incremented VoiceComm underrun/cushion (underruns: {underrunsBeforeDtx}->{friendCtx.PlaybackUnderrunCountForTest}, cushionMs: {cushionBeforeDtx}->{friendCtx.AdaptivePlaybackCushionMsForTest}).");
+                }
+
                 // Verify idle-unloaded VoxLock session does NOT enter a 1 Hz reload loop on silent WebRTC frames,
                 // and reloads cleanly once active speech resumes.
                 // First flush any partial active sine samples remaining in _ingest16kRing / input resampler (simulating continuous silence before idle timeout).
@@ -1721,6 +1770,7 @@ public static class SelfTestRunner
                 }
                 await Task.Delay(100, cancellationToken);
 
+                int activeCpuTracksBeforeUnload = CommAudioTrackContext.ActiveCpuVoxTrackCountForTest;
                 friendCtx.ForceIdleUnloadNowForSelfTest();
                 for (int w = 0; w < 40 && friendCtx.IsVoxLockSessionLoadedForTest; w++)
                 {
@@ -1729,6 +1779,12 @@ public static class SelfTestRunner
                 if (friendCtx.IsVoxLockSessionLoadedForTest)
                 {
                     throw new InvalidOperationException("Expected ForceIdleUnloadNowForSelfTest to unload VoxLock session.");
+                }
+                if (activeCpuTracksBeforeUnload > 0 &&
+                    CommAudioTrackContext.ActiveCpuVoxTrackCountForTest != activeCpuTracksBeforeUnload - 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Expected idle unload to decrement ActiveCpuVoxTrackCount ({activeCpuTracksBeforeUnload} -> {CommAudioTrackContext.ActiveCpuVoxTrackCountForTest}).");
                 }
 
                 for (int p = 0; p < 32; p++)
@@ -1754,6 +1810,11 @@ public static class SelfTestRunner
                 if (!friendCtx.IsVoxLockSessionLoadedForTest)
                 {
                     throw new InvalidOperationException("Active speech failed to reload idle-unloaded VoxLock session.");
+                }
+                if (CommAudioTrackContext.ActiveCpuVoxTrackCountForTest != activeCpuTracksBeforeUnload)
+                {
+                    throw new InvalidOperationException(
+                        $"Expected hot reload to restore ActiveCpuVoxTrackCount ({activeCpuTracksBeforeUnload}, got {CommAudioTrackContext.ActiveCpuVoxTrackCountForTest}).");
                 }
 
                 // Verify Delete / ClearVoiceprint resets enrollment & VoxLock state cleanly
@@ -2525,7 +2586,289 @@ public static class SelfTestRunner
         // Case 8: Verify VAD-off silence auto-reset, smooth disable ramp, and _resetEpoch race safety.
         VerifySvGateConcurrencyAndNoVadSilenceReset(gate, maleBCloseMic);
 
-        log($"[PASS] VoxLock CAM++ SV Gate verified (rawB_RMS={rawMaleBRms:F4}, cutoff={cutoffMs} ms, supp={suppressionDb:F1} dB, recovery={recoveryMs} ms, maleA_RMS={gatedMaleARms:F4}, mixRetain={mixRetainRatio:F3}, mixRejects={mixRejectHops}, falseRec={falseRecoveryHops})");
+        // Case 9: Multi-onset short target utterances (explicitly starts at maleATestRaw[0] to cover target_clean.wav 0..2s
+        // unvoiced-consonant onset + 5 unseen second-half onsets + -12 dB fading tail).
+        // Verify SV Gate never ducks or mutes target speaker across varied speech onsets or fading tails.
+        int shortUttTested = 0;
+        int shortUttDucks = 0;
+        const int uttBlocks512 = 25; // 800 ms @ 32 ms
+        int uttSamples = uttBlocks512 * voxFrame;
+        if (maleATestRaw.Length >= uttSamples)
+        {
+            int[] onsetOffsets = new int[6];
+            onsetOffsets[0] = 0; // target_clean.wav 0..0.8s (unvoiced consonant onset right after b=0..1)
+            int secondHalfBase = maleATestRaw.Length > 16000 * 8 ? maleATestRaw.Length / 2 : 0;
+            int secondHalfSpan = Math.Max(0, maleATestRaw.Length - secondHalfBase - uttSamples);
+            int strideSamples = Math.Max(4800, secondHalfSpan / 5);
+            for (int k = 1; k < onsetOffsets.Length; k++)
+            {
+                onsetOffsets[k] = Math.Min(maleATestRaw.Length - uttSamples, secondHalfBase + (k - 1) * strideSamples);
+            }
+
+            for (int k = 0; k < onsetOffsets.Length; k++)
+            {
+                int start = onsetOffsets[k];
+                if (k > 0 && ComputeTailRms(maleATestRaw.AsSpan(start, uttSamples), 0) < 0.005)
+                {
+                    continue;
+                }
+
+                shortUttTested++;
+                bool applySoftTail = k == onsetOffsets.Length - 1;
+                vox.ResetState();
+                gate.ResetStreamState();
+                Thread.Sleep(20);
+
+                for (int b = 0; b < uttBlocks512; b++)
+                {
+                    int srcOff = start + b * voxFrame;
+                    maleATestRaw.AsSpan(srcOff, voxFrame).CopyTo(voxInBuf);
+                    if (applySoftTail && b >= uttBlocks512 - 8)
+                    {
+                        float tailGain = 1.0f - 0.75f * ((b - (uttBlocks512 - 8) + 1) / 8.0f); // smooth -12 dB decay
+                        for (int i = 0; i < voxFrame; i++)
+                        {
+                            voxInBuf[i] *= tailGain;
+                        }
+                    }
+
+                    vox.ProcessFrame(voxInBuf, voxOutBuf);
+                    gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+                    Thread.Sleep(6);
+                    if (gate.CurrentTargetGain < 0.99f)
+                    {
+                        shortUttDucks++;
+                    }
+                }
+
+                // Allow async worker to finish evaluating the final block of the utterance.
+                Thread.Sleep(25);
+                if (gate.CurrentTargetGain < 0.99f)
+                {
+                    shortUttDucks++;
+                }
+            }
+        }
+
+        if (shortUttTested > 0 && shortUttDucks > 0)
+        {
+            throw new InvalidOperationException(
+                $"Target short-utterance / soft-tail preservation failed: {shortUttDucks} ducked/muted checks across {shortUttTested} utterances (lastScore={gate.LastSimilarityScore:F3}).");
+        }
+
+        // Case 10A: High-pitch / VoxLock over-suppression CAM++ rescue with realistic 24 ms (384-sample) OLA delay.
+        // Case 10B: Immediate switch into transitional [0.25, 0.45) band with Male B (0.40x) must exit rescue & reject (no deadband lockup).
+        gate.ResetStreamState();
+        Thread.Sleep(20);
+        const int rescueBlocks = 24; // 768 ms @ 32 ms
+        float[] rescuedOut = new float[rescueBlocks * voxFrame];
+        float[] olaDelay384 = new float[384];
+        int olaDelayPos = 0;
+        bool rescueActivated = false;
+        for (int b = 0; b < rescueBlocks; b++)
+        {
+            int srcOff = (b * voxFrame) % Math.Max(voxFrame, maleATest.Length - voxFrame);
+            maleATest.AsSpan(srcOff, voxFrame).CopyTo(voxInBuf);
+            for (int i = 0; i < voxFrame; i++)
+            {
+                float delayed = olaDelay384[olaDelayPos];
+                olaDelay384[olaDelayPos] = voxInBuf[i];
+                if (++olaDelayPos >= olaDelay384.Length) olaDelayPos = 0;
+                voxOutBuf[i] = delayed * 0.03f; // -30 dB VoxLock over-suppression with exact 24 ms OLA lag
+            }
+            gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+            voxOutBuf.AsSpan(0, voxFrame).CopyTo(rescuedOut.AsSpan(b * voxFrame, voxFrame));
+            Thread.Sleep(12);
+            if (gate.IsRescueBlendActive)
+            {
+                rescueActivated = true;
+            }
+        }
+        double rescuedTailRms = ComputeTailRms(rescuedOut, skipSamples: voxFrame * 12);
+        double targetTailRms = ComputeTailRms(maleATest.AsSpan(0, rescueBlocks * voxFrame), skipSamples: voxFrame * 12);
+        if (!rescueActivated || rescuedTailRms < targetTailRms * 0.65)
+        {
+            throw new InvalidOperationException(
+                $"High-pitch / over-suppression rescue did not restore target speech (activated={rescueActivated}, rescuedRms={rescuedTailRms:F4}, targetRms={targetTailRms:F4}, score={gate.LastSimilarityScore:F3}).");
+        }
+
+        // Case 10B: Immediately switch from rescued Male A to ratio=0.40 Male B (no silence reset!) -> must drop rescue & reject.
+        int deadbandExitBlocks = -1;
+        bool deadbandRejectedB = false;
+        for (int b = 0; b < 45; b++)
+        {
+            int srcOff = (b * voxFrame) % Math.Max(voxFrame, maleBCloseMic.Length - voxFrame);
+            maleBCloseMic.AsSpan(srcOff, voxFrame).CopyTo(voxInBuf);
+            for (int i = 0; i < voxFrame; i++)
+            {
+                float delayed = olaDelay384[olaDelayPos];
+                olaDelay384[olaDelayPos] = voxInBuf[i];
+                if (++olaDelayPos >= olaDelay384.Length) olaDelayPos = 0;
+                voxOutBuf[i] = delayed * 0.40f; // inside transitional [0.25, 0.45) band
+            }
+            gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+            Thread.Sleep(12);
+            if (deadbandExitBlocks < 0 && !gate.IsRescueBlendActive)
+            {
+                deadbandExitBlocks = b + 1;
+            }
+            if (gate.IsGateSuppressing)
+            {
+                deadbandRejectedB = true;
+            }
+        }
+        if (deadbandExitBlocks < 0 || deadbandExitBlocks > 12 || !deadbandRejectedB)
+        {
+            throw new InvalidOperationException(
+                $"High-pitch rescue deadband takeover check failed (exitBlocks={deadbandExitBlocks}, rejectedB={deadbandRejectedB}, rescueActive={gate.IsRescueBlendActive}).");
+        }
+
+        // Case 11: Noisy room (~0 dB SNR fan noise on target_clean.wav 0..4.5s) through REAL VoxLock ->
+        // verify zero rescue backfire & target speech passes cleanly.
+        int fanRescueBlocks = 0;
+        int fanActiveTailChecked = 0;
+        int fanActiveTailPassed = 0;
+        if (maleATestRaw.Length >= voxFrame * 140)
+        {
+            vox.ResetState();
+            gate.SetProfile(profile); // fresh session baseline
+            Thread.Sleep(20);
+            var fanRng = new Random(42);
+            float fanLp = 0f;
+            float[] fanNoise = new float[voxFrame * 140];
+            double fanSq = 0.0;
+            for (int i = 0; i < fanNoise.Length; i++)
+            {
+                float w = (float)(fanRng.NextDouble() * 2.0 - 1.0);
+                fanLp += 0.14f * (w - fanLp);
+                fanNoise[i] = fanLp;
+                fanSq += fanLp * fanLp;
+            }
+            float fanScale = 0.07f / MathF.Max(1e-6f, MathF.Sqrt((float)(fanSq / fanNoise.Length)));
+            for (int b = 0; b < 140; b++)
+            {
+                int off = b * voxFrame;
+                for (int i = 0; i < voxFrame; i++)
+                {
+                    voxInBuf[i] = Math.Clamp(maleATestRaw[off + i] + fanNoise[off + i] * fanScale, -0.98f, 0.98f);
+                }
+                vox.ProcessFrame(voxInBuf, voxOutBuf);
+                gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+                Thread.Sleep(10);
+                if (gate.IsRescueBlendActive)
+                {
+                    fanRescueBlocks++;
+                }
+                if (b >= 36)
+                {
+                    fanActiveTailChecked++;
+                    if (gate.CurrentTargetGain >= 0.99f)
+                    {
+                        fanActiveTailPassed++;
+                    }
+                }
+            }
+            if (fanRescueBlocks > 0 || (fanActiveTailChecked > 0 && fanActiveTailPassed < fanActiveTailChecked * 0.85))
+            {
+                throw new InvalidOperationException(
+                    $"Noisy fan-room guard failed (fanRescueBlocks={fanRescueBlocks}, tailPassed={fanActiveTailPassed}/{fanActiveTailChecked}, lastScore={gate.LastSimilarityScore:F3}).");
+            }
+        }
+
+        // Case 12A: Un-attenuated Male B passthrough (realistic 24 ms OLA delay, post = 0.95 * delayedPre, !_usePreVoxProbe)
+        // in a clean session must meet <= 260 ms cutoff SLA AND hold zero false recoveries over sustained 1.5 s leak.
+        gate.SetProfile(profile); // clear Case 11 fan-room noise floor before clean-room passthrough SLA check
+        Thread.Sleep(25);
+        Array.Clear(olaDelay384);
+        olaDelayPos = 0;
+        int passCutoffMs = -1;
+        int passFalseRecBlocks = 0;
+        for (int b = 0; b < 48; b++)
+        {
+            int srcOff = (b * voxFrame) % Math.Max(voxFrame, maleBCloseMic.Length - voxFrame);
+            maleBCloseMic.AsSpan(srcOff, voxFrame).CopyTo(voxInBuf);
+            for (int i = 0; i < voxFrame; i++)
+            {
+                float delayed = olaDelay384[olaDelayPos];
+                olaDelay384[olaDelayPos] = voxInBuf[i];
+                if (++olaDelayPos >= olaDelay384.Length) olaDelayPos = 0;
+                voxOutBuf[i] = delayed * 0.95f;
+            }
+            gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+            Thread.Sleep(passCutoffMs < 0 ? 32 : 12); // 1x real-time until cutoff, then verify sustained suppression
+            if (passCutoffMs < 0 && gate.CurrentTargetGain < 0.01f)
+            {
+                passCutoffMs = (b + 1) * 32;
+            }
+            else if (passCutoffMs >= 0 && !gate.IsGateSuppressing)
+            {
+                passFalseRecBlocks++;
+            }
+        }
+        if (passCutoffMs < 0 || passCutoffMs > 260)
+        {
+            throw new InvalidOperationException(
+                $"Un-attenuated Male B passthrough cutoff exceeded 260 ms SLA: passCutoffMs={passCutoffMs} ms (lastScore={gate.LastSimilarityScore:F3}).");
+        }
+        if (passFalseRecBlocks > 0)
+        {
+            throw new InvalidOperationException(
+                $"Un-attenuated Male B passthrough suffered false recovery breathing ({passFalseRecBlocks} blocks, lastScore={gate.LastSimilarityScore:F3}).");
+        }
+
+        // Case 12B: Bounded isSoftTail check — quiet un-attenuated Male B (0.0035 RMS) taking over after Male A must be rejected.
+        gate.SetProfile(profile);
+        Thread.Sleep(25);
+        Array.Clear(olaDelay384);
+        olaDelayPos = 0;
+        for (int b = 0; b < 25; b++)
+        {
+            int srcOff = (b * voxFrame) % Math.Max(voxFrame, maleATest.Length - voxFrame);
+            maleATest.AsSpan(srcOff, voxFrame).CopyTo(voxInBuf);
+            for (int i = 0; i < voxFrame; i++)
+            {
+                float delayed = olaDelay384[olaDelayPos];
+                olaDelay384[olaDelayPos] = voxInBuf[i];
+                if (++olaDelayPos >= olaDelay384.Length) olaDelayPos = 0;
+                voxOutBuf[i] = delayed * 0.95f;
+            }
+            gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+            Thread.Sleep(12);
+            if (gate.CurrentTargetGain < 0.99f)
+            {
+                throw new InvalidOperationException($"Male A unexpectedly ducked before quiet-B takeover check at block {b}.");
+            }
+        }
+        double maleBRmsForScale = Math.Max(1e-6, ComputeTailRms(maleBCloseMic, 0));
+        float quietScale = (float)(0.0035 / maleBRmsForScale);
+        bool quietBRejected = false;
+        for (int b = 0; b < 62; b++)
+        {
+            int srcOff = (b * voxFrame) % Math.Max(voxFrame, maleBCloseMic.Length - voxFrame);
+            for (int i = 0; i < voxFrame; i++)
+            {
+                float s = maleBCloseMic[srcOff + i] * quietScale;
+                voxInBuf[i] = s;
+                float delayed = olaDelay384[olaDelayPos];
+                olaDelay384[olaDelayPos] = s;
+                if (++olaDelayPos >= olaDelay384.Length) olaDelayPos = 0;
+                voxOutBuf[i] = delayed * 0.95f;
+            }
+            gate.PushAndApplyGate(voxInBuf, voxOutBuf, vadSpeechActive: true, out _);
+            Thread.Sleep(12);
+            if (gate.IsGateSuppressing)
+            {
+                quietBRejected = true;
+                break;
+            }
+        }
+        if (!quietBRejected)
+        {
+            throw new InvalidOperationException(
+                $"Bounded soft-tail guard failed: quiet un-attenuated Male B (0.0035 RMS) bypassed Stage 3 permanently (lastScore={gate.LastSimilarityScore:F3}).");
+        }
+
+        log($"[PASS] VoxLock CAM++ SV Gate verified (rawB_RMS={rawMaleBRms:F4}, cutoff={cutoffMs} ms, passCutoff={passCutoffMs} ms, supp={suppressionDb:F1} dB, recovery={recoveryMs} ms, maleA_RMS={gatedMaleARms:F4}, mixRetain={mixRetainRatio:F3}, mixRejects={mixRejectHops}, falseRec={falseRecoveryHops}, shortUtt={shortUttTested}/0duck, rescue={rescuedTailRms / Math.Max(1e-6, targetTailRms):F2}x, deadbandExit={deadbandExitBlocks * 32}ms, fanRescue={fanRescueBlocks})");
     }
 
     private static void VerifySvGateConcurrencyAndNoVadSilenceReset(
@@ -2747,6 +3090,266 @@ public static class SelfTestRunner
             double t = i / 48000.0;
             dst[i] = (float)(0.25 * Math.Sin(2 * Math.PI * 200.0 * t));
         }
+    }
+
+    private static async Task VerifyAuditSecurityAndRegressionFixesAsync(Action<string> log, CancellationToken cancellationToken)
+    {
+        // 1. ModelManifest path containment & TensorDimensionJsonConverter hardening (H-09, M-09)
+        string[] badModelPaths = ["..\\outside.onnx", "C:\\Windows\\System32\\cmd.exe", "\\\\evil\\share\\m.onnx", ""];
+        foreach (string badPath in badModelPaths)
+        {
+            bool threw = false;
+            try
+            {
+                _ = new ModelEntry { Path = badPath }.ResolveFullPath(AppContext.BaseDirectory);
+            }
+            catch (InvalidDataException)
+            {
+                threw = true;
+            }
+            if (!threw)
+            {
+                throw new InvalidOperationException($"ModelEntry.ResolveFullPath failed to reject unsafe path: '{badPath}'.");
+            }
+        }
+
+        TensorDimension negOneDim = JsonSerializer.Deserialize<TensorDimension>("-1");
+        if (negOneDim.IsStatic)
+        {
+            throw new InvalidOperationException("TensorDimension(-1) must deserialize as dynamic unknown, not static.");
+        }
+        foreach (string invalidDimJson in new[] { "-2", "0", "1.5" })
+        {
+            bool threw = false;
+            try
+            {
+                _ = JsonSerializer.Deserialize<TensorDimension>(invalidDimJson);
+            }
+            catch (JsonException)
+            {
+                threw = true;
+            }
+            if (!threw)
+            {
+                throw new InvalidOperationException($"TensorDimensionJsonConverter failed to reject '{invalidDimJson}'.");
+            }
+        }
+        ModelManifest? nullModelsManifest = JsonSerializer.Deserialize<ModelManifest>("{\"models\":null}");
+        if (nullModelsManifest is null || nullModelsManifest.FindByFilename("gtcrn.onnx") is not null || nullModelsManifest.FindByPath("a.onnx") is not null)
+        {
+            throw new InvalidOperationException("ModelManifest null-safety check failed for {\"models\":null}.");
+        }
+
+        // 2. VoiceprintStorage hash token sanitization (H-09)
+        string sanitizedCachePath = VoiceprintStorage.GetCacheFilePath("..\\..\\evil/token?*:1234567890abcdef");
+        string fullCachePath = Path.GetFullPath(sanitizedCachePath);
+        string fullAppDataDir = Path.GetFullPath(VoiceprintStorage.AppDataDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!fullCachePath.StartsWith(fullAppDataDir, StringComparison.OrdinalIgnoreCase) ||
+            fullCachePath.Contains("..", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"VoiceprintStorage.GetCacheFilePath escaped AppData directory: {fullCachePath}");
+        }
+
+        // 3. AppSettings.ValidateAndNormalize() (H-18)
+        var dirtySettings = new AppSettings
+        {
+            VoxLockVariant = (VoxLockModelVariant)99,
+            ComputeBackend = (ComputeBackend)99,
+            ThemePreference = (AppThemePreference)99,
+            Language = (AppLanguage)99,
+            VadThreshold = 5.0f,
+            VoiceprintWavPath = "   "
+        };
+        dirtySettings.ValidateAndNormalize();
+        if (!Enum.IsDefined(dirtySettings.VoxLockVariant) ||
+            !Enum.IsDefined(dirtySettings.ComputeBackend) ||
+            !Enum.IsDefined(dirtySettings.ThemePreference) ||
+            !Enum.IsDefined(dirtySettings.Language) ||
+            Math.Abs(dirtySettings.VadThreshold - 0.95f) > 1e-5f ||
+            string.IsNullOrWhiteSpace(dirtySettings.VoiceprintWavPath))
+        {
+            throw new InvalidOperationException("AppSettings.ValidateAndNormalize failed to sanitize invalid enum/threshold/path values.");
+        }
+        dirtySettings.VadThreshold = float.NaN;
+        dirtySettings.ValidateAndNormalize();
+        if (!float.IsFinite(dirtySettings.VadThreshold) || Math.Abs(dirtySettings.VadThreshold - 0.5f) > 1e-5f)
+        {
+            throw new InvalidOperationException("AppSettings.ValidateAndNormalize failed to reset NaN VadThreshold.");
+        }
+
+        // 4. WasapiPcmConverter 8-bit PCM round-trip & unsupported PCM zero-clear (M-06)
+        var fmt8 = new WaveFormat(16000, 8, 1);
+        float[] src8 = [0f, 0.5f, -0.5f, 1.0f, -1.0f];
+        byte[] encoded8 = new byte[src8.Length];
+        float[] decoded8 = new float[src8.Length];
+        WasapiPcmConverter.WriteMonoFloats(src8, fmt8, encoded8);
+        int read8 = WasapiPcmConverter.ReadMonoFloats(encoded8, fmt8, decoded8);
+        if (read8 != src8.Length || Math.Abs(decoded8[0]) > 0.02f || Math.Abs(decoded8[1] - 0.5f) > 0.02f || Math.Abs(decoded8[2] + 0.5f) > 0.02f)
+        {
+            throw new InvalidOperationException($"WasapiPcmConverter 8-bit PCM round-trip failed: read={read8}, vals=[{string.Join(',', decoded8)}].");
+        }
+        var fmtUnsupported = new WaveFormat(16000, 12, 1);
+        byte[] dirtyOut = new byte[16];
+        Array.Fill(dirtyOut, (byte)0xAA);
+        WasapiPcmConverter.WriteMonoFloats(src8, fmtUnsupported, dirtyOut);
+        if (dirtyOut.Take(src8.Length * fmtUnsupported.BlockAlign).Any(b => b != 0))
+        {
+            throw new InvalidOperationException("WasapiPcmConverter failed to zero-clear unsupported PCM bit depth output.");
+        }
+
+        // 5. StreamingResampler 64-bit 3x check does not overflow on int32-wrapping rates (L-03)
+        var overflowResampler = new StreamingResampler(48002, 1_431_671_766);
+        float[] inTiny = [0.1f, 0.2f, 0.3f, 0.4f];
+        float[] outTiny = new float[64];
+        overflowResampler.Process(inTiny, outTiny, out int consumedTiny, out int writtenTiny);
+        if (writtenTiny < 0 || consumedTiny < 0)
+        {
+            throw new InvalidOperationException("StreamingResampler overflow check failed.");
+        }
+
+        // 6. BrowserTabActivator scheme whitelist & control-char rejection (M-13)
+        if (BrowserTabActivator.TryOpenInternalBrowserUrl(null, "https://evil.example") ||
+            BrowserTabActivator.TryOpenInternalBrowserUrl(null, "chrome://extensions\r\nevil"))
+        {
+            throw new InvalidOperationException("BrowserTabActivator accepted disallowed URL scheme or control characters.");
+        }
+
+        // 7. CommWebSocketServer Origin-to-Platform hard binding (M-10) + duplicate header 400 + empty fragment flood (L-05)
+        using (var wsSecServer = new CommWebSocketServer(port: 0))
+        {
+            if (!wsSecServer.TryStart() || wsSecServer.BoundPort <= 0)
+            {
+                throw new InvalidOperationException("CommWebSocketServer failed to start for security regression test.");
+            }
+
+            // 7a. Cross-platform spoof: Origin=discord.com sending platform=kook must be rejected
+            bool spoofHelloAccepted = false;
+            wsSecServer.ClientHelloReceived += (_, ev) =>
+            {
+                if (ev.Platform == VoiceCommPlatform.Kook)
+                {
+                    spoofHelloAccepted = true;
+                }
+            };
+            using (var spoofWs = new ClientWebSocket())
+            {
+                spoofWs.Options.SetRequestHeader("Origin", "https://discord.com");
+                await spoofWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsSecServer.BoundPort}/"), cancellationToken);
+                byte[] spoofHello = Encoding.UTF8.GetBytes("{\"type\":\"hello\",\"marker\":\"VoicierVoice-Comm-Bridge-v1\",\"platform\":\"kook\"}");
+                await spoofWs.SendAsync(spoofHello, WebSocketMessageType.Text, true, cancellationToken);
+                byte[] recvBuf = new byte[256];
+                bool closedByServer = false;
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                waitCts.CancelAfter(2000);
+                try
+                {
+                    WebSocketReceiveResult r = await spoofWs.ReceiveAsync(recvBuf, waitCts.Token);
+                    closedByServer = r.MessageType == WebSocketMessageType.Close;
+                }
+                catch (WebSocketException)
+                {
+                    closedByServer = true;
+                }
+                if (spoofHelloAccepted || !closedByServer)
+                {
+                    throw new InvalidOperationException($"CommWebSocketServer failed Origin-to-Platform binding (accepted={spoofHelloAccepted}, closed={closedByServer}).");
+                }
+            }
+
+            // 7b. Duplicate Origin header must return HTTP 400
+            using (var tcp = new TcpClient())
+            {
+                await tcp.ConnectAsync(IPAddress.Loopback, wsSecServer.BoundPort, cancellationToken);
+                using NetworkStream ns = tcp.GetStream();
+                string rawReq =
+                    "GET / HTTP/1.1\r\n" +
+                    $"Host: 127.0.0.1:{wsSecServer.BoundPort}\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                    "Sec-WebSocket-Version: 13\r\n" +
+                    "Origin: https://discord.com\r\n" +
+                    "Origin: https://evil.example\r\n\r\n";
+                byte[] reqBytes = Encoding.ASCII.GetBytes(rawReq);
+                await ns.WriteAsync(reqBytes, cancellationToken);
+                byte[] respBuf = new byte[256];
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                readCts.CancelAfter(2000);
+                int n = await ns.ReadAsync(respBuf, readCts.Token);
+                string respLine = Encoding.ASCII.GetString(respBuf, 0, Math.Max(0, n));
+                if (!respLine.StartsWith("HTTP/1.1 400", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"Expected HTTP 400 for duplicate Origin header, got: {respLine}");
+                }
+            }
+
+            // 7c. Zero-length continuation fragment flood (> 256) must close connection
+            using (var fragWs = new ClientWebSocket())
+            {
+                fragWs.Options.SetRequestHeader("Origin", "https://discord.com");
+                await fragWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsSecServer.BoundPort}/"), cancellationToken);
+                bool floodRejected = false;
+                try
+                {
+                    for (int i = 0; i < 270; i++)
+                    {
+                        await fragWs.SendAsync(ReadOnlyMemory<byte>.Empty, WebSocketMessageType.Text, endOfMessage: false, cancellationToken);
+                    }
+                    byte[] recvBuf = new byte[128];
+                    using var floodCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    floodCts.CancelAfter(2000);
+                    WebSocketReceiveResult r = await fragWs.ReceiveAsync(recvBuf, floodCts.Token);
+                    floodRejected = r.MessageType == WebSocketMessageType.Close;
+                }
+                catch (WebSocketException)
+                {
+                    floodRejected = true;
+                }
+                catch (IOException)
+                {
+                    floodRejected = true;
+                }
+                if (!floodRejected)
+                {
+                    throw new InvalidOperationException("CommWebSocketServer did not reject excessive zero-length continuation fragments.");
+                }
+            }
+        }
+
+        // 8. VoiceCommService duplicate nameless DOM participant key disambiguation (H-21)
+        using (var dummyController = new VoiceLockController(AppContext.BaseDirectory))
+        using (var commSvcDup = new VoiceCommService(dummyController, wsPort: 0))
+        {
+            commSvcDup.Start();
+            using var wsDup = new ClientWebSocket();
+            wsDup.Options.SetRequestHeader("Origin", "https://discord.com");
+            await wsDup.ConnectAsync(new Uri($"ws://127.0.0.1:{commSvcDup.WebSocketServer.BoundPort}/"), cancellationToken);
+            string helloDup = "{\"type\":\"hello\",\"marker\":\"VoicierVoice-Comm-Bridge-v1\",\"platform\":\"discord\"}";
+            await wsDup.SendAsync(Encoding.UTF8.GetBytes(helloDup), WebSocketMessageType.Text, true, cancellationToken);
+            string stateDup = "{\"type\":\"state\",\"platform\":\"discord\",\"inVoiceChannel\":true,\"channelName\":\"DupTest\",\"selfName\":\"Me\",\"tracks\":[],\"participants\":[{\"id\":\"unknown\",\"name\":\"Alice\",\"avatarUrl\":\"\",\"isSelf\":false,\"isSpeaking\":false},{\"id\":\"unknown\",\"name\":\"Bob\",\"avatarUrl\":\"\",\"isSelf\":false,\"isSpeaking\":false}]}";
+            await wsDup.SendAsync(Encoding.UTF8.GetBytes(stateDup), WebSocketMessageType.Text, true, cancellationToken);
+
+            CommPlatformRuntimeState? dupState = null;
+            for (int w = 0; w < 40; w++)
+            {
+                CommPlatformRuntimeState st = commSvcDup.GetPlatformState(VoiceCommPlatform.Discord);
+                if (st.Speakers.Count >= 2)
+                {
+                    dupState = st;
+                    break;
+                }
+                await Task.Delay(30, cancellationToken);
+            }
+            if (dupState is null || dupState.Speakers.Count < 2 ||
+                dupState.Speakers.Select(s => s.TrackKey).Distinct(StringComparer.Ordinal).Count() != dupState.Speakers.Count)
+            {
+                throw new InvalidOperationException($"Duplicate nameless DOM participants were not assigned unique TrackKeys (count={dupState?.Speakers.Count ?? 0}).");
+            }
+            await wsDup.CloseAsync(WebSocketCloseStatus.NormalClosure, "Done", cancellationToken);
+        }
+
+        log("[PASS] Audit security & regression suite verified (manifest/path/settings/PCM8/resampler/URL/WS-Origin+400+frag/TrackKey)");
     }
 
     private static List<string> BackupExistingVoiceprintFiles(string backupDir)

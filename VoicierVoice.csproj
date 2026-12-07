@@ -15,7 +15,7 @@
     <ApplicationIcon>Assets\Icons\VoicierVoice.ico</ApplicationIcon>
     <Version>1.1.1-beta.2</Version>
     <Product>VoicierVoice</Product>
-    <UseGpuOnnxRuntime Condition="'$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'win-x64'">true</UseGpuOnnxRuntime>
+    <UseGpuOnnxRuntime Condition="'$(UseGpuOnnxRuntime)' == '' and '$(PlatformTarget)' == 'x64' and ('$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'win-x64')">true</UseGpuOnnxRuntime>
   </PropertyGroup>
 
   <ItemGroup>

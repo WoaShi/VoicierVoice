@@ -26,7 +26,7 @@ public sealed class AudioPipelineEngine : IDisposable
     private const int LowLatencyRenderLatencyMs = 24;
     private const int LowLatencyOutputPrebufferMs = 26;
     private const int LowLatencyOutputMaxBacklogMs = 96;
-    private const int VadHangoverFrames = 10;       // 10 * 32 ms = 320 ms
+    private const int VadHangoverFrames = 12;       // 12 * 32 ms = 384 ms (preserves soft/breathy sentence-final syllables)
     private const int SilenceResetThresholdFrames = 5;
     private const int VoxLockLstmResetThresholdFrames = 125; // 125 * 32 ms = 4.0 s continuous silence
     private static readonly long PreVadGtcrnRetryBackoffTicks = Stopwatch.Frequency * 15;
@@ -44,6 +44,7 @@ public sealed class AudioPipelineEngine : IDisposable
     private IAudioFilterStage? _gtcrnStage;
     private IAudioFilterStage? _preVadGtcrnStage;
     private int _preVadGtcrnInitInFlight;
+    private Task? _preVadGtcrnInitTask;
     private long _preVadGtcrnRetryAfterTick;
     private IVoiceIsolatorBackend? _voxLockBackend;
     private volatile SpeakerVerificationGate? _svGate;
@@ -117,8 +118,16 @@ public sealed class AudioPipelineEngine : IDisposable
     private Thread? _dspThread;
     private CancellationTokenSource? _runCts;
     private IDisposable? _processAudioBoostScope;
-    private volatile bool _isRunning;
+    private int _runningState; // 0 = stopped, 1 = running
+    private volatile Exception? _warmupException;
     private volatile bool _disposed;
+    private volatile bool _allOrtTasksDrainedOnDispose = true;
+
+    private bool _isRunning
+    {
+        get => Volatile.Read(ref _runningState) == 1;
+        set => Volatile.Write(ref _runningState, value ? 1 : 0);
+    }
 
     // Telemetry & counters
     private long _bufferOverruns;
@@ -144,6 +153,8 @@ public sealed class AudioPipelineEngine : IDisposable
     }
 
     public bool IsRunning => _isRunning;
+
+    public bool AllOrtTasksDrainedOnDispose => _allOrtTasksDrainedOnDispose;
 
     public TelemetrySnapshot LatestTelemetry => Volatile.Read(ref _latestTelemetry);
 
@@ -309,7 +320,10 @@ public sealed class AudioPipelineEngine : IDisposable
             }
 
             // Ensure any faulted remnants from a previous crashed capture/render session are cleaned up before restart.
-            StopInternalLocked();
+            if (!StopInternalLocked())
+            {
+                throw new InvalidOperationException("Previous DSP worker thread has not exited yet.");
+            }
 
             ApplySettings(settings);
             _affinityUpdatePending = true;
@@ -384,6 +398,7 @@ public sealed class AudioPipelineEngine : IDisposable
                     || string.Equals(defaultRenderId, _primaryRenderDeviceId, StringComparison.OrdinalIgnoreCase);
 
                 _runCts = new CancellationTokenSource();
+                _warmupException = null;
                 _isRunning = true;
                 _dspWarmupReady.Reset();
 
@@ -404,6 +419,14 @@ public sealed class AudioPipelineEngine : IDisposable
 
                 // Wait for the affinity-pinned DSP thread to finish ORT warmup before opening capture flow.
                 _dspWarmupReady.Wait(5000);
+                if (_warmupException is { } warmupEx)
+                {
+                    throw warmupEx;
+                }
+                if (!_isRunning)
+                {
+                    throw new InvalidOperationException("DSP worker stopped unexpectedly during startup warmup.");
+                }
 
                 PlayWasapiOutWithFallback(
                     ref _primaryOut,
@@ -466,7 +489,7 @@ public sealed class AudioPipelineEngine : IDisposable
         }, forceEvent: true);
     }
 
-    private void StopInternalLocked()
+    private bool StopInternalLocked()
     {
         _isRunning = false;
         try { _runCts?.Cancel(); } catch (ObjectDisposedException) { }
@@ -501,14 +524,18 @@ public sealed class AudioPipelineEngine : IDisposable
 
         StopMonitorOutputLocked();
 
+        bool dspJoined = true;
         if (_dspThread is not null && _dspThread.IsAlive && !ReferenceEquals(Thread.CurrentThread, _dspThread))
         {
-            _dspThread.Join(2500);
+            dspJoined = _dspThread.Join(2500);
         }
 
-        _dspThread = null;
-        _runCts?.Dispose();
-        _runCts = null;
+        if (dspJoined)
+        {
+            _dspThread = null;
+            _runCts?.Dispose();
+            _runCts = null;
+        }
 
         try { _capture?.Dispose(); } catch { }
         _capture = null;
@@ -524,6 +551,7 @@ public sealed class AudioPipelineEngine : IDisposable
         _primaryRenderDeviceId = null;
 
         Interlocked.Exchange(ref _processAudioBoostScope, null)?.Dispose();
+        return dspJoined;
     }
 
     private void TryStartMonitorOutputLocked()
@@ -725,9 +753,10 @@ public sealed class AudioPipelineEngine : IDisposable
 
     private void OnCaptureStopped(object? sender, StoppedEventArgs e)
     {
-        if (e.Exception is not null && _isRunning)
+        if (_isRunning && ReferenceEquals(sender, _capture))
         {
-            HandleFatalPipelineFault($"Capture error: {e.Exception.Message}", e.Exception);
+            Exception fault = e.Exception ?? new InvalidOperationException("WASAPI capture stopped unexpectedly.");
+            HandleFatalPipelineFault($"Capture error: {fault.Message}", fault);
         }
     }
 
@@ -759,7 +788,11 @@ public sealed class AudioPipelineEngine : IDisposable
 
     private void HandleFatalPipelineFault(string statusText, Exception ex)
     {
-        _isRunning = false;
+        if (Interlocked.Exchange(ref _runningState, 0) != 1)
+        {
+            return;
+        }
+
         try { _runCts?.Cancel(); } catch (ObjectDisposedException) { }
         TrySignalDspWork();
 
@@ -817,6 +850,13 @@ public sealed class AudioPipelineEngine : IDisposable
                 _vadStage?.Warmup();
                 _gtcrnStage?.Warmup();
                 _voxLockBackend?.Warmup();
+            }
+            catch (Exception ex)
+            {
+                // Report warmup failure synchronously to Start() without also firing async HandleFatalPipelineFault.
+                _warmupException = ex;
+                _isRunning = false;
+                return;
             }
             finally
             {
@@ -877,7 +917,14 @@ public sealed class AudioPipelineEngine : IDisposable
 
                 if (_inputRing16k.AvailableRead < HopSizeSamples)
                 {
-                    _dspWorkSignal.WaitOne(16);
+                    try
+                    {
+                        _dspWorkSignal.WaitOne(16);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
                     continue;
                 }
 
@@ -1063,7 +1110,13 @@ public sealed class AudioPipelineEngine : IDisposable
                                 lastVadProb = 0f;
                             }
 
-                            if (lastVadProb >= _vadThreshold)
+                            float openThreshold = _vadThreshold;
+                            float keepThreshold = MathF.Min(openThreshold, MathF.Max(0.15f, openThreshold * 0.5f));
+                            bool vadTriggered = vadSpeechActive
+                                ? lastVadProb >= keepThreshold
+                                : lastVadProb >= openThreshold;
+
+                            if (vadTriggered)
                             {
                                 hangoverRemaining = VadHangoverFrames;
                                 consecutiveSilenceFrames = 0;
@@ -1448,10 +1501,6 @@ public sealed class AudioPipelineEngine : IDisposable
                                             for (int s = 0; s < stagedHops; s++)
                                             {
                                                 Span<float> stagedSpan = _voxStagingIn.AsSpan(s * HopSizeSamples, HopSizeSamples);
-                                                if (applyFlushSvGate)
-                                                {
-                                                    stagedSpan.CopyTo(_hopOutput256);
-                                                }
                                                 if (gtcrnAvailable)
                                                 {
                                                     long tGtcrn = Stopwatch.GetTimestamp();
@@ -1461,7 +1510,7 @@ public sealed class AudioPipelineEngine : IDisposable
                                                 }
                                                 if (applyFlushSvGate)
                                                 {
-                                                    flushSvGate!.PushAndApplyGate(_hopOutput256, stagedSpan, vadSpeechActive: true, out _);
+                                                    flushSvGate!.PushAndApplyGate(stagedSpan, vadSpeechActive: true, out _);
                                                 }
                                                 if (s == 0)
                                                 {
@@ -1472,6 +1521,7 @@ public sealed class AudioPipelineEngine : IDisposable
                                                 WriteOutputToRings(stagedSpan);
                                             }
                                             voxStagingCount = 0;
+                                            prevEffectiveVoxActive = false;
                                         }
                                         else
                                         {
@@ -1738,7 +1788,8 @@ public sealed class AudioPipelineEngine : IDisposable
             return;
         }
 
-        _ = Task.Run(() =>
+        OnnxSessionFactory.BeginTrackedOrtActivity();
+        Task initTask = Task.Run(() =>
         {
             IAudioFilterStage? created = null;
             try
@@ -1781,8 +1832,10 @@ public sealed class AudioPipelineEngine : IDisposable
             finally
             {
                 Interlocked.Exchange(ref _preVadGtcrnInitInFlight, 0);
+                OnnxSessionFactory.EndTrackedOrtActivity();
             }
         });
+        Volatile.Write(ref _preVadGtcrnInitTask, initTask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -1883,7 +1936,7 @@ public sealed class AudioPipelineEngine : IDisposable
                 ((_voxLockSvGateEnabled && bypassSvGate is { IsEnabled: true, HasProfile: true }) ||
                  bypassSvGate.NeedsGainRampToUnity))
             {
-                bypassSvGate.PushAndApplyGate(rawHopForHistory, _hopOutput256, vadSpeechActive: true, out _);
+                bypassSvGate.PushAndApplyGate(_hopOutput256, vadSpeechActive: true, out _);
             }
             Apply16kTransitionCrossfade(_hopOutput256);
             lastOutputRms = WasapiPcmConverter.ComputeRmsAndPeak(_hopOutput256, out lastOutputPeak);
@@ -2127,6 +2180,8 @@ public sealed class AudioPipelineEngine : IDisposable
     public void Dispose()
     {
         IAudioFilterStage? preVadToDispose = null;
+        Task? preVadInitTask;
+        bool dspJoined;
         lock (_lifecycleLock)
         {
             if (_disposed)
@@ -2135,14 +2190,33 @@ public sealed class AudioPipelineEngine : IDisposable
             }
 
             _disposed = true;
-            StopInternalLocked();
+            dspJoined = StopInternalLocked();
             preVadToDispose = _preVadGtcrnStage;
             Volatile.Write(ref _preVadGtcrnStage, null);
+            preVadInitTask = Volatile.Read(ref _preVadGtcrnInitTask);
         }
 
-        try { preVadToDispose?.Dispose(); } catch { }
-        _dspWorkSignal.Dispose();
-        _dspWarmupReady.Dispose();
+        bool preVadDrained = true;
+        if (preVadInitTask is not null && !preVadInitTask.IsCompleted)
+        {
+            try
+            {
+                preVadDrained = preVadInitTask.Wait(2500);
+            }
+            catch
+            {
+                preVadDrained = true;
+            }
+        }
+
+        _allOrtTasksDrainedOnDispose = dspJoined && preVadDrained;
+
+        if (dspJoined)
+        {
+            try { preVadToDispose?.Dispose(); } catch { }
+            _dspWorkSignal.Dispose();
+            _dspWarmupReady.Dispose();
+        }
     }
 
     internal static void VerifyMicroUnderrunImmediateRecoveryForSelfTest()

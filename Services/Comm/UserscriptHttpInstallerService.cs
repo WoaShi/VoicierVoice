@@ -3,6 +3,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace VoiceLockStudio.Services.Comm;
@@ -15,8 +16,10 @@ namespace VoiceLockStudio.Services.Comm;
 public sealed class UserscriptHttpInstallerService : IDisposable
 {
     public const string ScriptFileName = "voiciervoice-comm.user.js";
+    private const string MetaScriptFileName = "voiciervoice-comm.meta.js";
     private const int MaxConcurrentClients = 16;
     private const int MaxRequestHeaderBytes = 16 * 1024;
+    private static readonly TimeSpan IdleShutdownTimeout = TimeSpan.FromMinutes(5);
 
     private readonly object _lock = new();
     private readonly byte[] _scriptBytes;
@@ -24,6 +27,8 @@ public sealed class UserscriptHttpInstallerService : IDisposable
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoopTask;
+    private Timer? _idleShutdownTimer;
+    private string _sessionNonce = string.Empty;
     private int _port;
     private int _activeClients;
     private volatile bool _disposed;
@@ -52,10 +57,13 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                     listener.Start();
                     int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
                     var cts = new CancellationTokenSource();
+                    string nonce = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
                     _listener = listener;
                     _port = boundPort;
+                    _sessionNonce = nonce;
                     _cts = cts;
-                    _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
+                    _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, boundPort, nonce, cts.Token));
+                    _idleShutdownTimer ??= new Timer(OnIdleShutdownTimer, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 }
                 catch
                 {
@@ -64,8 +72,42 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                 }
             }
 
-            return $"http://127.0.0.1:{_port}/{ScriptFileName}";
+            ResetIdleTimerLocked();
+            return $"http://127.0.0.1:{_port}/{_sessionNonce}/{ScriptFileName}";
         }
+    }
+
+    private void ResetIdleTimerLocked()
+    {
+        if (!_disposed && _listener is not null && _idleShutdownTimer is not null)
+        {
+            try { _idleShutdownTimer.Change(IdleShutdownTimeout, Timeout.InfiniteTimeSpan); } catch { }
+        }
+    }
+
+    private void OnIdleShutdownTimer(object? state)
+    {
+        StopListener();
+    }
+
+    private void StopListener()
+    {
+        TcpListener? listener;
+        CancellationTokenSource? cts;
+        lock (_lock)
+        {
+            listener = _listener;
+            cts = _cts;
+            _listener = null;
+            _cts = null;
+            _port = 0;
+            _sessionNonce = string.Empty;
+            try { _idleShutdownTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); } catch { }
+        }
+
+        try { cts?.Cancel(); } catch { }
+        try { listener?.Stop(); } catch { }
+        try { cts?.Dispose(); } catch { }
     }
 
     public static bool LaunchUrlInBrowser(string? browserExecutablePath, string url)
@@ -110,7 +152,7 @@ public sealed class UserscriptHttpInstallerService : IDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
+    private async Task AcceptLoopAsync(TcpListener listener, int boundPort, string expectedNonce, CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -127,7 +169,7 @@ public sealed class UserscriptHttpInstallerService : IDisposable
 
                 TcpClient accepted = client;
                 client = null;
-                _ = Task.Run(() => HandleClientAsync(accepted, cancellationToken), CancellationToken.None);
+                _ = Task.Run(() => HandleClientAsync(accepted, boundPort, expectedNonce, cancellationToken), CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -150,7 +192,19 @@ public sealed class UserscriptHttpInstallerService : IDisposable
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private static bool IsAllowedHostHeader(string? hostHeader, int boundPort)
+    {
+        if (string.IsNullOrWhiteSpace(hostHeader) || boundPort <= 0)
+        {
+            return false;
+        }
+
+        string trimmed = hostHeader.Trim();
+        return string.Equals(trimmed, $"127.0.0.1:{boundPort}", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, $"localhost:{boundPort}", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task HandleClientAsync(TcpClient client, int boundPort, string expectedNonce, CancellationToken cancellationToken)
     {
         try
         {
@@ -163,6 +217,7 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                 using NetworkStream stream = client.GetStream();
                 var requestBuf = new byte[MaxRequestHeaderBytes];
                 int totalRead = 0;
+                int headerEnd = -1;
 
                 while (totalRead < requestBuf.Length)
                 {
@@ -175,7 +230,8 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                     }
                     totalRead += read;
 
-                    if (requestBuf.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8) >= 0)
+                    headerEnd = requestBuf.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8);
+                    if (headerEnd >= 0)
                     {
                         break;
                     }
@@ -186,12 +242,51 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                     return;
                 }
 
-                string requestText = Encoding.ASCII.GetString(requestBuf, 0, totalRead);
-                int lineEnd = requestText.IndexOf("\r\n", StringComparison.Ordinal);
-                string requestLine = lineEnd > 0 ? requestText[..lineEnd] : requestText;
-                string[] parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                string method = parts.Length > 0 ? parts[0].ToUpperInvariant() : "GET";
-                string rawTarget = parts.Length > 1 ? parts[1] : "/";
+                if (headerEnd < 0)
+                {
+                    byte[] tooLarge = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
+                    await stream.WriteAsync(tooLarge, token).ConfigureAwait(false);
+                    await stream.FlushAsync(token).ConfigureAwait(false);
+                    return;
+                }
+
+                string requestText = Encoding.ASCII.GetString(requestBuf, 0, headerEnd);
+                string[] lines = requestText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+                if (lines.Length == 0)
+                {
+                    return;
+                }
+
+                string[] parts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                string method = parts.Length > 0 ? parts[0].ToUpperInvariant() : string.Empty;
+                string rawTarget = parts.Length > 1 ? parts[1] : string.Empty;
+
+                string? hostHeader = null;
+                bool sawHost = false;
+                bool duplicateHost = false;
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int colon = lines[i].IndexOf(':');
+                    if (colon <= 0)
+                    {
+                        continue;
+                    }
+                    string name = lines[i][..colon].Trim();
+                    if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (sawHost) duplicateHost = true;
+                        sawHost = true;
+                        hostHeader = lines[i][(colon + 1)..].Trim();
+                    }
+                }
+
+                if (duplicateHost || !IsAllowedHostHeader(hostHeader, boundPort))
+                {
+                    byte[] forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
+                    await stream.WriteAsync(forbidden, token).ConfigureAwait(false);
+                    await stream.FlushAsync(token).ConfigureAwait(false);
+                    return;
+                }
 
                 int queryIdx = rawTarget.IndexOf('?');
                 string path = queryIdx >= 0 ? rawTarget[..queryIdx] : rawTarget;
@@ -205,16 +300,25 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                     return;
                 }
 
-                if (path.EndsWith(".user.js", StringComparison.OrdinalIgnoreCase) ||
-                    path.EndsWith(".meta.js", StringComparison.OrdinalIgnoreCase) ||
-                    path == "/")
+                string expectedScriptPath = $"/{expectedNonce}/{ScriptFileName}";
+                string expectedMetaPath = $"/{expectedNonce}/{MetaScriptFileName}";
+                bool isScriptPath = string.Equals(path, expectedScriptPath, StringComparison.OrdinalIgnoreCase);
+                bool isMetaPath = string.Equals(path, expectedMetaPath, StringComparison.OrdinalIgnoreCase);
+
+                if (isScriptPath || isMetaPath)
                 {
+                    lock (_lock)
+                    {
+                        ResetIdleTimerLocked();
+                    }
+
                     string headers =
                         "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: text/javascript; charset=utf-8\r\n" +
                         $"Content-Length: {_scriptBytes.Length}\r\n" +
                         "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
                         "X-Content-Type-Options: nosniff\r\n" +
+                        "Cross-Origin-Resource-Policy: same-origin\r\n" +
                         "Connection: close\r\n\r\n";
 
                     byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
@@ -222,7 +326,7 @@ public sealed class UserscriptHttpInstallerService : IDisposable
                     if (method == "GET")
                     {
                         await stream.WriteAsync(_scriptBytes, token).ConfigureAwait(false);
-                        if (path.EndsWith(".user.js", StringComparison.OrdinalIgnoreCase))
+                        if (isScriptPath)
                         {
                             ScriptServed?.Invoke(this, EventArgs.Empty);
                         }
@@ -282,6 +386,8 @@ public sealed class UserscriptHttpInstallerService : IDisposable
             }
             _disposed = true;
 
+            try { _idleShutdownTimer?.Dispose(); } catch { }
+            _idleShutdownTimer = null;
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
             _listener = null;

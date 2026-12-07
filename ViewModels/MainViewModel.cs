@@ -123,6 +123,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private VoiceprintRecordingProgress? _latestRecordingProgress;
     private int _recordingProgressQueued;
     private long _lastRecordingUiTick;
+    private readonly object _telemetryFilterLock = new();
     private PipelineRunState _lastTrayRunState = PipelineRunState.Stopped;
     private bool _lastTraySleeping;
     private string? _latestActiveCoreRawDescription;
@@ -170,6 +171,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanToggleSvGate))]
     [NotifyCanExecuteChangedFor(nameof(RebuildCacheCommand))]
     [NotifyCanExecuteChangedFor(nameof(PlaySampleCommand))]
+    [NotifyCanExecuteChangedFor(nameof(TogglePipelineCommand))]
     private bool _isBusy;
 
     [ObservableProperty]
@@ -466,18 +468,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 }
                 catch (Exception ex)
                 {
-                    SetPipelineRunningFlagFromTelemetry(false);
-                    StatusKind = PipelineStatusKind.Faulted;
-                    _lastStatusError = ex.Message;
-                    StatusBadgeText = AppStrings.Current.FormatStatusFaulted(ex.Message);
+                    RecordFaultStatus(ex.Message, AppStrings.Current.FormatStatusFaulted(ex.Message));
                 }
             }
         }
         catch (Exception ex)
         {
-            StatusKind = PipelineStatusKind.Faulted;
-            _lastStatusError = ex.Message;
-            StatusBadgeText = AppStrings.Current.FormatInitFailed(ex.Message);
+            RecordFaultStatus(ex.Message, AppStrings.Current.FormatInitFailed(ex.Message));
         }
         finally
         {
@@ -1011,7 +1008,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    private bool CanTogglePipeline() => !IsBusy;
+
+    [RelayCommand(CanExecute = nameof(CanTogglePipeline))]
     private async Task TogglePipelineAsync()
     {
         await SetPipelineRunningAsync(!_controller.IsPipelineRunning);
@@ -1082,6 +1081,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         var recordCts = new CancellationTokenSource();
         _voiceprintRecordCts = recordCts;
+        // Stop any active or in-flight sample audition cleanly off the UI thread before recording begins.
+        Interlocked.Increment(ref _samplePlaybackSeq);
+        IsPlayingSample = false;
         IsRecording = true;
         _isStoppingRecording = false;
         Volatile.Write(ref _latestRecordingProgress, null);
@@ -1092,6 +1094,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            await Task.Run(() =>
+            {
+                lock (_samplePlaybackLock)
+                {
+                    if (!_disposed)
+                    {
+                        _controller.StopSamplePlayback();
+                    }
+                }
+            }, recordCts.Token);
             await EnsureSelectedDevicesAppliedAsync(recordCts.Token);
             recordCts.Token.ThrowIfCancellationRequested();
             VoiceprintProfileInfo profile = await _controller.RecordAndEnrollVoiceprintAsync(5.0, recordCts.Token);
@@ -1268,15 +1280,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            SetPipelineRunningFlagFromTelemetry(false);
-            StatusKind = PipelineStatusKind.Faulted;
-            _lastStatusError = ex.Message;
-            StatusBadgeText = AppStrings.Current.FormatStatusFaulted(ex.Message);
+            RecordFaultStatus(ex.Message, AppStrings.Current.FormatStatusFaulted(ex.Message));
         }
         finally
         {
             SetPipelineRunningFlagFromTelemetry(_controller.IsPipelineRunning);
             EndBusy();
+        }
+    }
+
+    private void RecordFaultStatus(string rawError, string formattedBadge)
+    {
+        SetPipelineRunningFlagFromTelemetry(_controller.IsPipelineRunning);
+        StatusKind = PipelineStatusKind.Faulted;
+        _lastStatusError = rawError;
+        StatusBadgeText = formattedBadge;
+        InputLevelPercent = 0;
+        OutputLevelPercent = 0;
+        VadLiveProbText = "--";
+        _cachedLatencyMs = int.MinValue;
+        _cachedInfTenths = int.MinValue;
+        _cachedVadProbHundredths = int.MinValue;
+
+        TelemetrySnapshot faultSnapshot = TelemetrySnapshot.Idle with
+        {
+            TimestampUtc = DateTimeOffset.UtcNow,
+            State = PipelineRunState.Faulted,
+            StatusText = formattedBadge,
+            ActiveBackendDescription = _controller.ActiveProviderSummary
+        };
+        Volatile.Write(ref _latestSnapshot, faultSnapshot);
+        lock (_telemetryFilterLock)
+        {
+            _lastTrayRunState = PipelineRunState.Faulted;
+            _lastTraySleeping = false;
         }
     }
 
@@ -1304,9 +1341,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            StatusKind = PipelineStatusKind.Faulted;
-            _lastStatusError = ex.Message;
-            StatusBadgeText = AppStrings.Current.FormatDeviceSwitchFailed(ex.Message);
+            RecordFaultStatus(ex.Message, AppStrings.Current.FormatDeviceSwitchFailed(ex.Message));
+        }
+        finally
+        {
+            SetPipelineRunningFlagFromTelemetry(_controller.IsPipelineRunning);
         }
     }
 
@@ -1332,12 +1371,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             string errMsg = AppStrings.Current.FormatSwitchFailed(ex.Message);
             CudaFallbackNotice = errMsg;
             HasCudaFallbackNotice = true;
-            StatusKind = PipelineStatusKind.Faulted;
-            _lastStatusError = errMsg;
-            StatusBadgeText = errMsg;
+            RecordFaultStatus(ex.Message, errMsg);
         }
         finally
         {
+            SetPipelineRunningFlagFromTelemetry(_controller.IsPipelineRunning);
             EndBusy();
         }
     }
@@ -1616,15 +1654,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void RefreshStatusFromSnapshot()
     {
-        if (_latestSnapshot is { } snapshot)
-        {
-            ApplyTelemetrySnapshot(snapshot);
-            return;
-        }
-
         if (StatusKind == PipelineStatusKind.Faulted && !string.IsNullOrWhiteSpace(_lastStatusError))
         {
             StatusBadgeText = AppStrings.Current.FormatStatusFaulted(_lastStatusError);
+            return;
+        }
+
+        if (_latestSnapshot is { } snapshot)
+        {
+            ApplyTelemetrySnapshot(snapshot);
             return;
         }
 
@@ -1691,11 +1729,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             // If hiding to tray while in transient VAD Sleeping state, normalize tray badge to Running
             // so the tray tooltip doesn't remain stuck on "Sleeping" indefinitely while hidden.
-            TelemetrySnapshot? current = Volatile.Read(ref _latestSnapshot);
-            if (current is { State: PipelineRunState.Running })
+            bool shouldNormalizeSleeping = false;
+            lock (_telemetryFilterLock)
             {
-                _lastTrayRunState = PipelineRunState.Running;
-                _lastTraySleeping = false;
+                TelemetrySnapshot? current = Volatile.Read(ref _latestSnapshot);
+                if (current is { State: PipelineRunState.Running })
+                {
+                    _lastTrayRunState = PipelineRunState.Running;
+                    _lastTraySleeping = false;
+                    shouldNormalizeSleeping = true;
+                }
+            }
+
+            if (shouldNormalizeSleeping)
+            {
                 BeginInvokeOnUi(() =>
                 {
                     if (!_disposed && !_isWindowActiveForTelemetry && StatusKind == PipelineStatusKind.Sleeping)
@@ -1907,36 +1954,39 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         bool sleeping = VadEnabled && snapshot.State == PipelineRunState.Running && !snapshot.VadSpeechActive;
 
-        if (!_isWindowActiveForTelemetry)
+        lock (_telemetryFilterLock)
         {
-            // When minimized/hidden in tray, only dispatch UI/tray updates on coarse PipelineRunState changes
-            // (skipping rapid VAD speech/sleep toggles) for zero background UI churn.
-            if (snapshot.State == _lastTrayRunState)
+            if (!_isWindowActiveForTelemetry)
             {
-                return;
+                // When minimized/hidden in tray, only dispatch UI/tray updates on coarse PipelineRunState changes
+                // (skipping rapid VAD speech/sleep toggles) for zero background UI churn.
+                if (snapshot.State == _lastTrayRunState)
+                {
+                    return;
+                }
+
+                _lastTrayRunState = snapshot.State;
+                _lastTraySleeping = false;
             }
-
-            _lastTrayRunState = snapshot.State;
-            _lastTraySleeping = false;
-        }
-        else if (snapshot.State == PipelineRunState.Running && ActiveTab != NavigationTab.Pipeline)
-        {
-            if (snapshot.State == _lastTrayRunState && sleeping == _lastTraySleeping)
+            else if (snapshot.State == PipelineRunState.Running && ActiveTab != NavigationTab.Pipeline)
             {
-                return;
+                if (snapshot.State == _lastTrayRunState && sleeping == _lastTraySleeping)
+                {
+                    return;
+                }
+
+                _lastTrayRunState = snapshot.State;
+                _lastTraySleeping = sleeping;
             }
-
-            _lastTrayRunState = snapshot.State;
-            _lastTraySleeping = sleeping;
-        }
-        else
-        {
-            _lastTrayRunState = snapshot.State;
-            _lastTraySleeping = sleeping;
-
-            if (snapshot.State == PipelineRunState.Running)
+            else
             {
-                Interlocked.Exchange(ref _lastUiTelemetryTick, Stopwatch.GetTimestamp());
+                _lastTrayRunState = snapshot.State;
+                _lastTraySleeping = sleeping;
+
+                if (snapshot.State == PipelineRunState.Running)
+                {
+                    Interlocked.Exchange(ref _lastUiTelemetryTick, Stopwatch.GetTimestamp());
+                }
             }
         }
 
@@ -2035,9 +2085,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnControllerPlaybackStopped(object? sender, EventArgs e)
     {
+        int seq = Volatile.Read(ref _samplePlaybackSeq);
         BeginInvokeOnUi(() =>
         {
-            if (!_disposed)
+            if (!_disposed && Volatile.Read(ref _samplePlaybackSeq) == seq && !_controller.IsPlayingSample)
             {
                 IsPlayingSample = false;
             }

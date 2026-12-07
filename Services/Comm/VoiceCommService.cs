@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using VoiceLockStudio.Models;
 using VoiceLockStudio.Services.Audio;
+using VoiceLockStudio.Services.Backends;
 
 namespace VoiceLockStudio.Services.Comm;
 
@@ -42,6 +43,7 @@ public sealed record CommPlatformRuntimeState(
 public sealed class VoiceCommService : IDisposable
 {
     private const int MaxTracksPerSession = 32;
+    private const int MaxTotalTracks = 48;
     private const int MaxCachedSpeakerPrefs = 512;
 
     private sealed class SpeakerUserPrefs
@@ -79,8 +81,9 @@ public sealed class VoiceCommService : IDisposable
     private readonly ConcurrentDictionary<Guid, SessionRuntime> _sessions = new();
     private readonly ConcurrentDictionary<string, CommAudioTrackContext> _trackContexts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SpeakerUserPrefs> _speakerPrefs = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<int, Task> _pendingDisposeTasks = new();
-    private int _disposeTaskSeq;
+    private readonly ConcurrentQueue<CommAudioTrackContext> _disposeQueue = new();
+    private int _disposeWorkerRunning;
+    private Task? _disposeWorkerTask;
     private readonly object _trackCreateLock = new();
     private readonly object _settingsLock = new();
     private readonly object _playbackLock = new();
@@ -363,8 +366,24 @@ public sealed class VoiceCommService : IDisposable
                      string.Equals(s.DisplayName, p.DisplayName, StringComparison.OrdinalIgnoreCase)));
                 if (!alreadyRepresented)
                 {
-                    string domTrackKey = $"dom:{session.SessionId:N}:{p.SpeakerId}";
+                    string domTrackKey = pHasRealId
+                        ? $"dom:{session.SessionId:N}:{p.SpeakerId}"
+                        : $"dom:{session.SessionId:N}:name:{p.DisplayName.Trim().ToLowerInvariant()}";
                     SpeakerUserPrefs? prefs = TryGetSpeakerPrefs(platform, p.SpeakerId, p.DisplayName);
+                    bool prefVad = false, prefGtcrn = false, prefVox = false, prefMuted = false;
+                    float prefVol = 1.0f;
+                    if (prefs is not null)
+                    {
+                        lock (prefs)
+                        {
+                            prefVad = prefs.VadEnabled;
+                            prefGtcrn = prefs.GtcrnEnabled;
+                            prefVox = prefs.VoxLockEnabled;
+                            prefVol = prefs.Volume;
+                            prefMuted = prefs.IsMuted;
+                        }
+                    }
+
                     speakers.Add(new CommSpeakerSnapshot(
                         TrackKey: domTrackKey,
                         Platform: platform,
@@ -373,11 +392,11 @@ public sealed class VoiceCommService : IDisposable
                         AvatarUrl: p.AvatarUrl,
                         Rms: 0f,
                         IsSpeaking: p.IsSpeaking,
-                        VadEnabled: prefs?.VadEnabled ?? false,
-                        GtcrnEnabled: prefs?.GtcrnEnabled ?? false,
-                        VoxLockEnabled: prefs?.VoxLockEnabled ?? false,
-                        Volume: prefs?.Volume ?? 1.0f,
-                        IsMuted: prefs?.IsMuted ?? false,
+                        VadEnabled: prefVad,
+                        GtcrnEnabled: prefGtcrn,
+                        VoxLockEnabled: prefVox,
+                        Volume: prefVol,
+                        IsMuted: prefMuted,
                         IsVoiceprintEnrolled: false,
                         IsEnrolling: false,
                         BufferedSpeechSeconds: 0.0,
@@ -514,6 +533,23 @@ public sealed class VoiceCommService : IDisposable
             prefs.VoxLockEnabled = voxLockEnabled;
             prefs.Volume = Math.Clamp(volume, 0f, 2f);
             prefs.IsMuted = isMuted;
+        }
+
+        // Keep any prior display-name fallback entry synchronized when writing an ID-keyed entry
+        // so reconnects prior to speakerId resolution do not re-apply stale preferences.
+        string? nameKey = BuildSpeakerPrefsKey(platform, null, displayName);
+        if (!string.IsNullOrEmpty(nameKey) &&
+            !string.Equals(nameKey, key, StringComparison.OrdinalIgnoreCase) &&
+            _speakerPrefs.TryGetValue(nameKey, out SpeakerUserPrefs? namePrefs))
+        {
+            lock (namePrefs)
+            {
+                namePrefs.VadEnabled = vadEnabled;
+                namePrefs.GtcrnEnabled = gtcrnEnabled;
+                namePrefs.VoxLockEnabled = voxLockEnabled;
+                namePrefs.Volume = Math.Clamp(volume, 0f, 2f);
+                namePrefs.IsMuted = isMuted;
+            }
         }
     }
 
@@ -791,6 +827,11 @@ public sealed class VoiceCommService : IDisposable
 
     private void OnWsClientHello(object? sender, (Guid SessionId, VoiceCommPlatform Platform, string TabTitle) info)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         MarkUserscriptInstalledPersisted();
         _sessions.AddOrUpdate(
             info.SessionId,
@@ -809,22 +850,38 @@ public sealed class VoiceCommService : IDisposable
                 }
                 return existing;
             });
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        if (!_disposed)
+        {
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void OnWsClientDisconnected(object? sender, Guid sessionId)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_sessions.TryRemove(sessionId, out SessionRuntime? removedSession))
         {
             RemoveSessionTracks(removedSession);
         }
         // Always perform a fallback sweep by sessionId so no orphaned tracks remain.
         RemoveSessionTracks(sessionId);
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        if (!_disposed)
+        {
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void OnWsStateReceived(object? sender, CommStateMessage msg)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         MarkUserscriptInstalledPersisted();
 
         IReadOnlyList<CommTrackDto> boundedTracks = msg.Tracks.Count > MaxTracksPerSession
@@ -873,6 +930,23 @@ public sealed class VoiceCommService : IDisposable
         }
         else
         {
+            // Clean up tracks whose WebRTC receiver ended BEFORE creating new tracks so slot churn
+            // does not transiently double total active tracks or hit MaxTotalTracks unnecessarily.
+            List<CommAudioTrackContext>? toDispose = null;
+            foreach (KeyValuePair<ushort, CommAudioTrackContext> kv in session.TracksBySlot)
+            {
+                if (!activeSlots.Contains(kv.Key) && session.TracksBySlot.TryRemove(kv.Key, out CommAudioTrackContext? removed))
+                {
+                    _trackContexts.TryRemove(removed.TrackKey, out _);
+                    _mixerEngine.RemoveTrack(removed.TrackKey, disposeTrack: false);
+                    removed.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
+                    toDispose ??= [];
+                    toDispose.Add(removed);
+                }
+            }
+
+            DisposeTracksAsync(toDispose);
+
             foreach (CommTrackDto t in boundedTracks)
             {
                 bool existed = session.TracksBySlot.TryGetValue(t.TrackSlot, out CommAudioTrackContext? ctx);
@@ -902,25 +976,12 @@ public sealed class VoiceCommService : IDisposable
                     }
                 }
             }
-
-            // Clean up tracks whose WebRTC receiver ended
-            List<CommAudioTrackContext>? toDispose = null;
-            foreach (KeyValuePair<ushort, CommAudioTrackContext> kv in session.TracksBySlot)
-            {
-                if (!activeSlots.Contains(kv.Key) && session.TracksBySlot.TryRemove(kv.Key, out CommAudioTrackContext? removed))
-                {
-                    _trackContexts.TryRemove(removed.TrackKey, out _);
-                    _mixerEngine.RemoveTrack(removed.TrackKey, disposeTrack: false);
-                    removed.VoiceprintStateChanged -= OnTrackVoiceprintStateChanged;
-                    toDispose ??= [];
-                    toDispose.Add(removed);
-                }
-            }
-
-            DisposeTracksAsync(toDispose);
         }
 
-        StateChanged?.Invoke(this, EventArgs.Empty);
+        if (!_disposed)
+        {
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void OnWsAudioFrameSpanReceived(
@@ -986,6 +1047,11 @@ public sealed class VoiceCommService : IDisposable
 
             if (!_trackContexts.TryGetValue(trackKey, out ctx))
             {
+                if (_trackContexts.Count >= MaxTotalTracks)
+                {
+                    return null;
+                }
+
                 var created = new CommAudioTrackContext(
                     trackKey,
                     session.SessionId,
@@ -1085,25 +1151,46 @@ public sealed class VoiceCommService : IDisposable
             return;
         }
 
-        int id = Interlocked.Increment(ref _disposeTaskSeq);
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // Register BEFORE scheduling Task.Run so fast completions can never race ahead of insertion.
-        _pendingDisposeTasks[id] = tcs.Task;
-        _ = Task.Run(() =>
+        for (int i = 0; i < tracks.Count; i++)
+        {
+            _disposeQueue.Enqueue(tracks[i]);
+        }
+
+        StartDisposeWorkerIfNeeded();
+    }
+
+    private void StartDisposeWorkerIfNeeded()
+    {
+        if (Interlocked.CompareExchange(ref _disposeWorkerRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        OnnxSessionFactory.BeginTrackedOrtActivity();
+        Task worker = Task.Run(() =>
         {
             try
             {
-                foreach (CommAudioTrackContext track in tracks)
+                while (true)
                 {
-                    try { track.Dispose(); } catch { }
+                    while (_disposeQueue.TryDequeue(out CommAudioTrackContext? track))
+                    {
+                        try { track.Dispose(); } catch { }
+                    }
+
+                    Interlocked.Exchange(ref _disposeWorkerRunning, 0);
+                    if (_disposeQueue.IsEmpty || Interlocked.CompareExchange(ref _disposeWorkerRunning, 1, 0) != 0)
+                    {
+                        break;
+                    }
                 }
             }
             finally
             {
-                _pendingDisposeTasks.TryRemove(id, out _);
-                tcs.TrySetResult();
+                OnnxSessionFactory.EndTrackedOrtActivity();
             }
         });
+        Volatile.Write(ref _disposeWorkerTask, worker);
     }
 
     private static string BuildTrackKey(Guid sessionId, ushort trackSlot) =>
@@ -1127,7 +1214,7 @@ public sealed class VoiceCommService : IDisposable
             }
         }
 
-        if (changed)
+        if (changed && !_disposed)
         {
             UserscriptStatusChanged?.Invoke(this, EventArgs.Empty);
             StateChanged?.Invoke(this, EventArgs.Empty);
@@ -1190,10 +1277,15 @@ public sealed class VoiceCommService : IDisposable
         }
         _sessions.Clear();
 
-        Task[] pending = [.. _pendingDisposeTasks.Values];
-        if (pending.Length > 0)
+        while (_disposeQueue.TryDequeue(out CommAudioTrackContext? queuedTrack))
         {
-            try { Task.WaitAll(pending, 1500); } catch { }
+            try { queuedTrack.Dispose(); } catch { }
+        }
+
+        Task? disposeWorker = Volatile.Read(ref _disposeWorkerTask);
+        if (disposeWorker is not null && !disposeWorker.IsCompleted)
+        {
+            try { disposeWorker.Wait(2000); } catch { }
         }
     }
 }

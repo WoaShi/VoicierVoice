@@ -47,6 +47,8 @@ public sealed class CommWebSocketServer : IDisposable
     private const int MaxConnections = 16;
     private const int MaxHandshakeBytes = 16 * 1024;
     private const int MaxMessageBytes = 2 * 1024 * 1024;
+    private const int MaxFragmentsPerMessage = 256;
+    private const int SendCloseTimeoutMs = 1500;
     private const int MaxTracksPerState = 64;
     private const int MaxParticipantsPerState = 256;
     private const int MaxAvatarHttpsUrlLength = 2048;
@@ -56,17 +58,17 @@ public sealed class CommWebSocketServer : IDisposable
     private static readonly byte[] FocusTabPayload = "{\"type\":\"focus_tab\"}"u8.ToArray();
     private static readonly byte[] PassthroughRestorePayload = "{\"type\":\"passthrough_restore\",\"enabled\":true}"u8.ToArray();
 
-    private static readonly HashSet<string> AllowedOrigins = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly Dictionary<string, VoiceCommPlatform> AllowedOriginPlatforms = new(StringComparer.OrdinalIgnoreCase)
     {
-        "https://web.oopz.cn",
-        "https://oopz.cn",
-        "https://discord.com",
-        "https://ptb.discord.com",
-        "https://canary.discord.com",
-        "https://www.kookapp.cn",
-        "https://kookapp.cn",
-        "https://www.kaiheila.cn",
-        "https://kaiheila.cn"
+        ["https://web.oopz.cn"] = VoiceCommPlatform.Oopz,
+        ["https://oopz.cn"] = VoiceCommPlatform.Oopz,
+        ["https://discord.com"] = VoiceCommPlatform.Discord,
+        ["https://ptb.discord.com"] = VoiceCommPlatform.Discord,
+        ["https://canary.discord.com"] = VoiceCommPlatform.Discord,
+        ["https://www.kookapp.cn"] = VoiceCommPlatform.Kook,
+        ["https://kookapp.cn"] = VoiceCommPlatform.Kook,
+        ["https://www.kaiheila.cn"] = VoiceCommPlatform.Kook,
+        ["https://kaiheila.cn"] = VoiceCommPlatform.Kook
     };
 
     private sealed class PrefixedReadStream : Stream
@@ -154,8 +156,9 @@ public sealed class CommWebSocketServer : IDisposable
         public required Guid Id { get; init; }
         public required TcpClient TcpClient { get; init; }
         public required WebSocket WebSocket { get; init; }
+        public required VoiceCommPlatform OriginBoundPlatform { get; init; }
         public SemaphoreSlim SendLock { get; } = new(1, 1);
-        public VoiceCommPlatform Platform { get; set; } = VoiceCommPlatform.Oopz;
+        public VoiceCommPlatform Platform => OriginBoundPlatform;
         public bool HasPlatform { get; set; }
         public string TabTitle { get; set; } = string.Empty;
     }
@@ -180,7 +183,18 @@ public sealed class CommWebSocketServer : IDisposable
     public bool IsRunning => _listener is not null && !_disposed;
 
     public static bool IsOriginAllowed(string? origin) =>
-        !string.IsNullOrWhiteSpace(origin) && AllowedOrigins.Contains(origin.Trim());
+        TryResolveOriginPlatform(origin, out _);
+
+    public static bool TryResolveOriginPlatform(string? origin, out VoiceCommPlatform platform)
+    {
+        if (!string.IsNullOrWhiteSpace(origin) &&
+            AllowedOriginPlatforms.TryGetValue(origin.Trim(), out platform))
+        {
+            return true;
+        }
+        platform = default;
+        return false;
+    }
 
     public static string SanitizeAvatarUrl(string? rawUrl)
     {
@@ -290,39 +304,88 @@ public sealed class CommWebSocketServer : IDisposable
 
     public bool TrySendFocusTab(VoiceCommPlatform platform)
     {
+        CancellationToken serverToken = CancellationToken.None;
+        lock (_lifecycleLock)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+            if (_cts is not null)
+            {
+                try { serverToken = _cts.Token; } catch (ObjectDisposedException) { return false; }
+            }
+        }
+
         bool sent = false;
         foreach (ClientSession s in _sessions.Values)
         {
             if (s.HasPlatform && s.Platform == platform && s.WebSocket.State == WebSocketState.Open)
             {
-                _ = SendTextSafeAsync(s, FocusTabPayload);
+                _ = SendTextSafeAsync(s, FocusTabPayload, serverToken);
                 sent = true;
             }
         }
         return sent;
     }
 
-    private static async Task SendTextSafeAsync(ClientSession session, ReadOnlyMemory<byte> payload)
+    private static async Task SendTextSafeAsync(ClientSession session, ReadOnlyMemory<byte> payload, CancellationToken serverToken)
     {
+        bool lockAcquired = false;
         try
         {
-            await session.SendLock.WaitAsync().ConfigureAwait(false);
-            try
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+            timeoutCts.CancelAfter(SendCloseTimeoutMs);
+            await session.SendLock.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+            if (session.WebSocket.State == WebSocketState.Open)
             {
-                if (session.WebSocket.State == WebSocketState.Open)
-                {
-                    await session.WebSocket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None)
-                        .ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                session.SendLock.Release();
+                await session.WebSocket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, timeoutCts.Token)
+                    .ConfigureAwait(false);
             }
         }
         catch
         {
-            // Ignore transient send or disposal races.
+            // Ignore transient send, timeout, or disposal races.
+        }
+        finally
+        {
+            if (lockAcquired)
+            {
+                try { session.SendLock.Release(); } catch { }
+            }
+        }
+    }
+
+    private static async Task CloseOutputSafeAsync(
+        ClientSession session,
+        WebSocketCloseStatus status,
+        string statusDescription,
+        CancellationToken cancellationToken)
+    {
+        bool lockAcquired = false;
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(SendCloseTimeoutMs);
+            await session.SendLock.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+            if (session.WebSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                await session.WebSocket.CloseOutputAsync(status, statusDescription, timeoutCts.Token)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Ignore close handshake timeout or disposal races.
+        }
+        finally
+        {
+            if (lockAcquired)
+            {
+                try { session.SendLock.Release(); } catch { }
+            }
         }
     }
 
@@ -417,7 +480,8 @@ public sealed class CommWebSocketServer : IDisposable
             using (tcp)
             {
                 using NetworkStream stream = tcp.GetStream();
-                (string? secWebSocketKey, Stream? upgradeStream) = await TryPerformHandshakeAsync(stream, _boundPort, cancellationToken).ConfigureAwait(false);
+                (string? secWebSocketKey, Stream? upgradeStream, VoiceCommPlatform originPlatform) =
+                    await TryPerformHandshakeAsync(stream, _boundPort, cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(secWebSocketKey) || upgradeStream is null)
                 {
                     return;
@@ -433,7 +497,8 @@ public sealed class CommWebSocketServer : IDisposable
                 {
                     Id = sessionId,
                     TcpClient = tcp,
-                    WebSocket = ws
+                    WebSocket = ws,
+                    OriginBoundPlatform = originPlatform
                 };
                 _sessions[sessionId] = session;
                 registered = true;
@@ -453,7 +518,8 @@ public sealed class CommWebSocketServer : IDisposable
                 _sessions.TryRemove(sessionId, out _);
             }
             ws?.Dispose();
-            try { session?.SendLock.Dispose(); } catch { }
+            // Do not dispose SendLock here while concurrent SendTextSafeAsync/Dispose may still reference it;
+            // SemaphoreSlim holds no OS kernel handle unless AvailableWaitHandle is accessed.
             if (registered)
             {
                 ClientDisconnected?.Invoke(this, sessionId);
@@ -476,7 +542,7 @@ public sealed class CommWebSocketServer : IDisposable
                    string.Equals(trimmed, $"localhost:{boundPort}", StringComparison.OrdinalIgnoreCase)));
     }
 
-    private static async Task<(string? Key, Stream? UpgradeStream)> TryPerformHandshakeAsync(
+    private static async Task<(string? Key, Stream? UpgradeStream, VoiceCommPlatform Platform)> TryPerformHandshakeAsync(
         NetworkStream stream,
         int boundPort,
         CancellationToken cancellationToken)
@@ -494,7 +560,7 @@ public sealed class CommWebSocketServer : IDisposable
             int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), token).ConfigureAwait(false);
             if (read <= 0)
             {
-                return (null, null);
+                return (null, null, default);
             }
             total += read;
 
@@ -510,7 +576,7 @@ public sealed class CommWebSocketServer : IDisposable
             byte[] tooLarge = "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"u8.ToArray();
             await stream.WriteAsync(tooLarge, token).ConfigureAwait(false);
             await stream.FlushAsync(token).ConfigureAwait(false);
-            return (null, null);
+            return (null, null, default);
         }
 
         string req = Encoding.ASCII.GetString(buf, 0, headerEnd);
@@ -520,12 +586,16 @@ public sealed class CommWebSocketServer : IDisposable
             byte[] badMethod = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"u8.ToArray();
             await stream.WriteAsync(badMethod, token).ConfigureAwait(false);
             await stream.FlushAsync(token).ConfigureAwait(false);
-            return (null, null);
+            return (null, null, default);
         }
 
         string? wsKey = null;
         string? hostHeader = null;
         string? originHeader = null;
+        bool sawWsKey = false;
+        bool sawHost = false;
+        bool sawOrigin = false;
+        bool duplicateSensitiveHeader = false;
         bool isUpgrade = false;
         bool hasConnectionUpgrade = false;
 
@@ -553,24 +623,38 @@ public sealed class CommWebSocketServer : IDisposable
             }
             else if (name.Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
             {
+                if (sawWsKey) duplicateSensitiveHeader = true;
+                sawWsKey = true;
                 wsKey = value;
             }
             else if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
             {
+                if (sawHost) duplicateSensitiveHeader = true;
+                sawHost = true;
                 hostHeader = value;
             }
             else if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase))
             {
+                if (sawOrigin) duplicateSensitiveHeader = true;
+                sawOrigin = true;
                 originHeader = value;
             }
         }
 
-        if (!IsAllowedHostHeader(hostHeader, boundPort) || !IsOriginAllowed(originHeader))
+        if (duplicateSensitiveHeader)
+        {
+            byte[] badDup = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"u8.ToArray();
+            await stream.WriteAsync(badDup, token).ConfigureAwait(false);
+            await stream.FlushAsync(token).ConfigureAwait(false);
+            return (null, null, default);
+        }
+
+        if (!IsAllowedHostHeader(hostHeader, boundPort) || !TryResolveOriginPlatform(originHeader, out VoiceCommPlatform originPlatform))
         {
             byte[] forbidden = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"u8.ToArray();
             await stream.WriteAsync(forbidden, token).ConfigureAwait(false);
             await stream.FlushAsync(token).ConfigureAwait(false);
-            return (null, null);
+            return (null, null, default);
         }
 
         if (!isUpgrade || !hasConnectionUpgrade || string.IsNullOrWhiteSpace(wsKey) || wsKey.Length > 128)
@@ -578,7 +662,7 @@ public sealed class CommWebSocketServer : IDisposable
             byte[] badReq = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"u8.ToArray();
             await stream.WriteAsync(badReq, token).ConfigureAwait(false);
             await stream.FlushAsync(token).ConfigureAwait(false);
-            return (null, null);
+            return (null, null, default);
         }
 
         string acceptSource = wsKey + WebSocketGuid;
@@ -598,13 +682,14 @@ public sealed class CommWebSocketServer : IDisposable
         Stream upgradeStream = total > bodyStart
             ? new PrefixedReadStream(stream, buf, bodyStart, total - bodyStart)
             : stream;
-        return (wsKey, upgradeStream);
+        return (wsKey, upgradeStream, originPlatform);
     }
 
     private async Task ReceiveLoopAsync(ClientSession session, CancellationToken cancellationToken)
     {
         byte[] chunk = new byte[64 * 1024];
         using var messageStream = new MemoryStream(64 * 1024);
+        int fragmentCount = 0;
 
         while (!cancellationToken.IsCancellationRequested && session.WebSocket.State == WebSocketState.Open)
         {
@@ -614,35 +699,30 @@ public sealed class CommWebSocketServer : IDisposable
 
             if (result.MessageType == WebSocketMessageType.Close)
             {
-                try
-                {
-                    await session.WebSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Bye", CancellationToken.None)
-                        .ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Ignore close handshake errors.
-                }
+                await CloseOutputSafeAsync(session, WebSocketCloseStatus.NormalClosure, "Bye", cancellationToken)
+                    .ConfigureAwait(false);
                 break;
             }
 
             ReadOnlyMemory<byte> payloadMem;
-            if (result.EndOfMessage && messageStream.Length == 0)
+            if (result.EndOfMessage && messageStream.Length == 0 && fragmentCount == 0)
             {
                 payloadMem = chunk.AsMemory(0, result.Count);
             }
             else
             {
+                fragmentCount++;
+                if (fragmentCount > MaxFragmentsPerMessage)
+                {
+                    await CloseOutputSafeAsync(session, WebSocketCloseStatus.PolicyViolation, "Too many fragments", cancellationToken)
+                        .ConfigureAwait(false);
+                    break;
+                }
+
                 if (messageStream.Length + result.Count > MaxMessageBytes)
                 {
-                    try
-                    {
-                        await session.WebSocket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", CancellationToken.None)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
+                    await CloseOutputSafeAsync(session, WebSocketCloseStatus.MessageTooBig, "Message too large", cancellationToken)
+                        .ConfigureAwait(false);
                     break;
                 }
 
@@ -657,6 +737,7 @@ public sealed class CommWebSocketServer : IDisposable
                 }
 
                 payloadMem = messageStream.GetBuffer().AsMemory(0, (int)messageStream.Length);
+                fragmentCount = 0;
             }
 
             if (result.MessageType == WebSocketMessageType.Binary)
@@ -665,7 +746,12 @@ public sealed class CommWebSocketServer : IDisposable
             }
             else if (result.MessageType == WebSocketMessageType.Text)
             {
-                HandleTextControl(session, payloadMem);
+                if (!HandleTextControl(session, payloadMem))
+                {
+                    await CloseOutputSafeAsync(session, WebSocketCloseStatus.PolicyViolation, "Platform mismatch with Origin", cancellationToken)
+                        .ConfigureAwait(false);
+                    break;
+                }
             }
 
             if (messageStream.Length > 0)
@@ -740,7 +826,7 @@ public sealed class CommWebSocketServer : IDisposable
         return false;
     }
 
-    private void HandleTextControl(ClientSession session, ReadOnlyMemory<byte> payload)
+    private bool HandleTextControl(ClientSession session, ReadOnlyMemory<byte> payload)
     {
         try
         {
@@ -748,15 +834,24 @@ public sealed class CommWebSocketServer : IDisposable
             JsonElement root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return;
+                return true;
             }
 
             string? msgType = TryGetJsonString(root, "type");
             string? platformStr = TryGetJsonString(root, "platform");
 
-            if (VoiceCommPlatformExtensions.TryParseProtocolKey(platformStr, out VoiceCommPlatform platform))
+            if (!string.IsNullOrWhiteSpace(platformStr))
             {
-                session.Platform = platform;
+                if (!VoiceCommPlatformExtensions.TryParseProtocolKey(platformStr, out VoiceCommPlatform claimedPlatform) ||
+                    claimedPlatform != session.OriginBoundPlatform)
+                {
+                    // Reject cross-platform spoofing or mid-session platform switching inconsistent with Origin.
+                    return false;
+                }
+                session.HasPlatform = true;
+            }
+            else if (string.Equals(msgType, "hello", StringComparison.OrdinalIgnoreCase))
+            {
                 session.HasPlatform = true;
             }
 
@@ -772,7 +867,7 @@ public sealed class CommWebSocketServer : IDisposable
                 {
                     ClientHelloReceived?.Invoke(this, (session.Id, session.Platform, session.TabTitle));
                 }
-                return;
+                return true;
             }
 
             if (string.Equals(msgType, "state", StringComparison.OrdinalIgnoreCase) && session.HasPlatform)
@@ -861,6 +956,7 @@ public sealed class CommWebSocketServer : IDisposable
         {
             // Ignore malformed JSON messages from page scripts.
         }
+        return true;
     }
 
     public void Dispose()
@@ -900,7 +996,7 @@ public sealed class CommWebSocketServer : IDisposable
                         {
                             if (s.WebSocket.State == WebSocketState.Open)
                             {
-                                using var opCts = new CancellationTokenSource(250);
+                                var opCts = new CancellationTokenSource(250);
                                 Task sendTask = s.WebSocket.SendAsync(
                                     PassthroughRestorePayload,
                                     WebSocketMessageType.Text,
@@ -908,11 +1004,30 @@ public sealed class CommWebSocketServer : IDisposable
                                     opCts.Token);
                                 if (sendTask.Wait(250) && sendTask.IsCompletedSuccessfully)
                                 {
-                                    using var closeCts = new CancellationTokenSource(200);
-                                    s.WebSocket.CloseOutputAsync(
+                                    opCts.Dispose();
+                                    var closeCts = new CancellationTokenSource(200);
+                                    Task closeTask = s.WebSocket.CloseOutputAsync(
                                         WebSocketCloseStatus.NormalClosure,
                                         "Server closing",
-                                        closeCts.Token).Wait(200);
+                                        closeCts.Token);
+                                    if (!closeTask.Wait(200))
+                                    {
+                                        try { closeCts.Cancel(); } catch { }
+                                        try { s.WebSocket.Abort(); } catch { }
+                                    }
+                                    else
+                                    {
+                                        closeCts.Dispose();
+                                    }
+                                }
+                                else
+                                {
+                                    try { opCts.Cancel(); } catch { }
+                                    try { s.WebSocket.Abort(); } catch { }
+                                    if (sendTask.Wait(50))
+                                    {
+                                        opCts.Dispose();
+                                    }
                                 }
                             }
                         }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
@@ -57,6 +58,39 @@ public static class OnnxSessionFactory
 
     private static readonly object CudaPathSync = new();
     private static bool _cudaPathInitialized;
+    private static int _activeOrtBackgroundOperations;
+
+    public static int ActiveOrtBackgroundOperations => Volatile.Read(ref _activeOrtBackgroundOperations);
+
+    public static void BeginTrackedOrtActivity() => Interlocked.Increment(ref _activeOrtBackgroundOperations);
+
+    public static void EndTrackedOrtActivity() => Interlocked.Decrement(ref _activeOrtBackgroundOperations);
+
+    /// <summary>
+    /// Waits up to <paramref name="timeoutMs"/> for all tracked background ONNX Runtime tasks
+    /// to finish before tearing down the global <see cref="OrtEnv"/> on application exit.
+    /// </summary>
+    public static bool WaitAllOrtActivitiesDrained(int timeoutMs)
+    {
+        if (Volatile.Read(ref _activeOrtBackgroundOperations) <= 0)
+        {
+            return true;
+        }
+
+        long startTick = Stopwatch.GetTimestamp();
+        double maxMs = Math.Max(0, timeoutMs);
+        while (Volatile.Read(ref _activeOrtBackgroundOperations) > 0)
+        {
+            double elapsedMs = (Stopwatch.GetTimestamp() - startTick) * 1000.0 / Stopwatch.Frequency;
+            if (elapsedMs >= maxMs)
+            {
+                return false;
+            }
+            Thread.Sleep(10);
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Returns <see cref="AudioStageOptions.Manifest"/> when provided, or loads the default
@@ -127,9 +161,9 @@ public static class OnnxSessionFactory
         if (requestedBackend == ComputeBackend.Cuda)
         {
             string? cudaFallbackReason = null;
-            if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
+            if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             {
-                cudaFallbackReason = $"CUDA EP is not supported on ARM64 for '{entry.Filename}'; fell back to CPU.";
+                cudaFallbackReason = $"CUDA EP is only supported on x64 (current: {RuntimeInformation.ProcessArchitecture}) for '{entry.Filename}'; fell back to CPU.";
             }
             else
             {
@@ -198,7 +232,7 @@ public static class OnnxSessionFactory
     {
         ArgumentNullException.ThrowIfNull(descriptor);
 
-        if (descriptor.Shape.Count == 0)
+        if (descriptor.Shape is null || descriptor.Shape.Count == 0)
         {
             return [];
         }
@@ -239,6 +273,10 @@ public static class OnnxSessionFactory
         long total = 1;
         for (int i = 0; i < shape.Length; i++)
         {
+            if (shape[i] <= 0)
+            {
+                throw new InvalidDataException($"Tensor shape contains non-positive dimension {shape[i]} at axis {i}.");
+            }
             total = checked(total * shape[i]);
         }
 
@@ -289,7 +327,9 @@ public static class OnnxSessionFactory
                 // Prepend CUDA 11.8 bin before newer CUDA toolkits (e.g. 13.x) so ORT 1.17.1 resolves
                 // cudart64_110 / cublas64_11 / cufft64_10 / cudnn64_8 reliably.
                 string currentPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-                if (!currentPath.StartsWith(cuda118Bin, StringComparison.OrdinalIgnoreCase))
+                bool alreadyFirst = currentPath.Equals(cuda118Bin, StringComparison.OrdinalIgnoreCase) ||
+                    currentPath.StartsWith(cuda118Bin + ";", StringComparison.OrdinalIgnoreCase);
+                if (!alreadyFirst)
                 {
                     string updatedPath = string.IsNullOrEmpty(currentPath)
                         ? cuda118Bin
@@ -322,19 +362,19 @@ public static class OnnxSessionFactory
             }
         }
 
-        foreach (string? dir in candidates)
-        {
-            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-            {
-                return dir;
-            }
-        }
-
         return null;
     }
 
-    private static string? CombineIfSet(string? root, string child) =>
-        string.IsNullOrWhiteSpace(root) ? null : Path.Combine(root.Trim(), child);
+    private static string? CombineIfSet(string? root, string child)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return null;
+        }
+
+        string cleaned = root.Trim().Trim('"');
+        return string.IsNullOrEmpty(cleaned) ? null : Path.Combine(cleaned, child);
+    }
 
     private static class NativeMethods
     {

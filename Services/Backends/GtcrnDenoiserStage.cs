@@ -193,13 +193,14 @@ public sealed class GtcrnDenoiserStage : IAudioFilterStage
 
                     float[] bufA = GC.AllocateArray<float>(elemCount, pinned: true);
                     float[] bufB = GC.AllocateArray<float>(elemCount, pinned: true);
-                    OrtValue ortA = OrtValue.CreateTensorValueFromMemory(bufA, shape);
-                    OrtValue ortB = OrtValue.CreateTensorValueFromMemory(bufB, shape);
-
                     _cacheBuffersA[cIdx] = bufA;
                     _cacheBuffersB[cIdx] = bufB;
+
+                    OrtValue ortA = OrtValue.CreateTensorValueFromMemory(bufA, shape);
                     _ortCachesA[cIdx] = ortA;
+                    OrtValue ortB = OrtValue.CreateTensorValueFromMemory(bufB, shape);
                     _ortCachesB[cIdx] = ortB;
+
                     _cacheInputSlots[cIdx] = i;
                     _cacheOutputSlots[cIdx] = outSlot;
 
@@ -231,7 +232,7 @@ public sealed class GtcrnDenoiserStage : IAudioFilterStage
 
     private void TryBuildIoBindingsLocked(int mixInIdx, int enhOutIdx)
     {
-        if (_sessionResult is null || _ortMix is null || _ortEnh is null)
+        if (_sessionResult is null || _sessionResult.ActiveBackend != ComputeBackend.Cpu || _ortMix is null || _ortEnh is null)
         {
             return;
         }

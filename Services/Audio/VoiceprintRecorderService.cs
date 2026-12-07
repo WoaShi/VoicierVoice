@@ -22,6 +22,7 @@ public sealed class VoiceprintRecorderService : IDisposable
 
     private readonly AudioDeviceService _deviceService;
     private readonly object _sync = new();
+    private readonly object _playbackTransitionLock = new();
 
     private WasapiCapture? _capture;
     private CancellationTokenSource? _recordCts;
@@ -31,7 +32,7 @@ public sealed class VoiceprintRecorderService : IDisposable
 
     private volatile bool _isRecording;
     private volatile bool _isPlaying;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public VoiceprintRecorderService(AudioDeviceService? deviceService = null)
     {
@@ -52,10 +53,10 @@ public sealed class VoiceprintRecorderService : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         durationSeconds = Math.Clamp(durationSeconds, 3.0, 10.0);
-        StopPlayback();
 
         lock (_sync)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_isRecording)
             {
                 throw new InvalidOperationException("Voiceprint recording is already in progress.");
@@ -63,6 +64,9 @@ public sealed class VoiceprintRecorderService : IDisposable
             _isRecording = true;
             _recordCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         }
+
+        // Stop any active or in-flight playback after claiming _isRecording so StartPlayback cannot reopen the WAV file.
+        StopPlayback();
 
         string outputPath = VoiceprintStorage.DefaultUserRawVoiceWavPath;
         int targetSamples = (int)Math.Round(TargetSampleRate * durationSeconds);
@@ -72,6 +76,7 @@ public sealed class VoiceprintRecorderService : IDisposable
         MMDevice? captureDevice = null;
         var completionTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         WasapiCapture? capture = null;
+        Action? detachCaptureHandlers = null;
 
         try
         {
@@ -189,6 +194,15 @@ public sealed class VoiceprintRecorderService : IDisposable
 
             capture.DataAvailable += OnDataAvailable;
             capture.RecordingStopped += OnRecordingStopped;
+            detachCaptureHandlers = () =>
+            {
+                Volatile.Write(ref activeCapture, null);
+                if (capture is not null)
+                {
+                    capture.DataAvailable -= OnDataAvailable;
+                    capture.RecordingStopped -= OnRecordingStopped;
+                }
+            };
 
             CancellationToken linkedToken = _recordCts!.Token;
             using CancellationTokenRegistration reg = linkedToken.Register(() =>
@@ -289,6 +303,14 @@ public sealed class VoiceprintRecorderService : IDisposable
                 throw new InvalidOperationException("Microphone input appears muted or completely silent.");
             }
 
+            // Clamp and sanitize resampled floats before 16-bit PCM write because NAudio WaveFileWriter.WriteSample(float)
+            // performs an unclamped (short)(32767f * sample) cast that wraps around when |s| > 1.0f.
+            for (int i = 0; i < validSamples; i++)
+            {
+                float s = recorded16k[i];
+                recorded16k[i] = float.IsFinite(s) ? Math.Clamp(s, -1f, 1f) : 0f;
+            }
+
             string tempPath = $"{outputPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
             try
             {
@@ -327,6 +349,8 @@ public sealed class VoiceprintRecorderService : IDisposable
         }
         finally
         {
+            detachCaptureHandlers?.Invoke();
+
             lock (_sync)
             {
                 if (ReferenceEquals(_capture, capture))
@@ -335,11 +359,16 @@ public sealed class VoiceprintRecorderService : IDisposable
                 }
                 _recordCts?.Dispose();
                 _recordCts = null;
-                _isRecording = false;
             }
 
+            try { capture?.StopRecording(); } catch { }
             try { capture?.Dispose(); } catch { }
             try { captureDevice?.Dispose(); } catch { }
+
+            lock (_sync)
+            {
+                _isRecording = false;
+            }
         }
     }
 
@@ -372,73 +401,88 @@ public sealed class VoiceprintRecorderService : IDisposable
             throw new FileNotFoundException("Reference voiceprint WAV file not found.", targetPath);
         }
 
-        StopPlayback();
-
-        MMDevice? renderDevice = _deviceService.ResolveDevice(renderDeviceId, DataFlow.Render)
-            ?? throw new InvalidOperationException("No active WASAPI render device was found.");
-
-        WaveFileReader? reader = null;
-        WasapiOut? wasapiOut = null;
-        bool transferredToFields = false;
-
-        try
+        lock (_playbackTransitionLock)
         {
-            reader = new WaveFileReader(targetPath);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_isRecording)
+            {
+                throw new InvalidOperationException("Cannot start playback while recording is in progress.");
+            }
+
+            StopPlaybackLocked();
+
+            MMDevice? renderDevice = _deviceService.ResolveDevice(renderDeviceId, DataFlow.Render)
+                ?? throw new InvalidOperationException("No active WASAPI render device was found.");
+
+            WaveFileReader? reader = null;
+            WasapiOut? wasapiOut = null;
+            bool transferredToFields = false;
+
             try
             {
-                wasapiOut = new WasapiOut(renderDevice, AudioClientShareMode.Shared, useEventSync: true, latency: 20);
-                var provider = new WavFileResamplingProvider(reader, wasapiOut.OutputWaveFormat);
-                wasapiOut.Init(provider);
+                reader = new WaveFileReader(targetPath);
+                try
+                {
+                    wasapiOut = new WasapiOut(renderDevice, AudioClientShareMode.Shared, useEventSync: true, latency: 20);
+                    var provider = new WavFileResamplingProvider(reader, wasapiOut.OutputWaveFormat);
+                    wasapiOut.Init(provider);
+                }
+                catch
+                {
+                    try { wasapiOut?.Dispose(); } catch { }
+                    wasapiOut = new WasapiOut(renderDevice, AudioClientShareMode.Shared, useEventSync: false, latency: 35);
+                    reader.Position = 0;
+                    var provider = new WavFileResamplingProvider(reader, wasapiOut.OutputWaveFormat);
+                    wasapiOut.Init(provider);
+                }
+
+                WasapiOut capturedOut = wasapiOut;
+                capturedOut.PlaybackStopped += (_, _) =>
+                {
+                    // Always dispatch off PlayThread to prevent self-Join deadlocks when SynchronizationContext is null,
+                    // and atomically match _playbackOut under _sync so a stale callback can never kill a newer playback.
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        if (StopPlaybackIfCurrent(capturedOut))
+                        {
+                            PlaybackStopped?.Invoke(this, EventArgs.Empty);
+                        }
+                    });
+                };
+
+                lock (_sync)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (_isRecording)
+                    {
+                        throw new InvalidOperationException("Cannot start playback while recording is in progress.");
+                    }
+
+                    _playbackReader = reader;
+                    _playbackOut = wasapiOut;
+                    _isPlaying = true;
+                    transferredToFields = true;
+                }
+
+                wasapiOut.Play();
             }
             catch
             {
-                try { wasapiOut?.Dispose(); } catch { }
-                wasapiOut = new WasapiOut(renderDevice, AudioClientShareMode.Shared, useEventSync: false, latency: 35);
-                reader.Position = 0;
-                var provider = new WavFileResamplingProvider(reader, wasapiOut.OutputWaveFormat);
-                wasapiOut.Init(provider);
-            }
-
-            WasapiOut capturedOut = wasapiOut;
-            capturedOut.PlaybackStopped += (_, _) =>
-            {
-                // Always dispatch off PlayThread to prevent self-Join deadlocks when SynchronizationContext is null,
-                // and atomically match _playbackOut under _sync so a stale callback can never kill a newer playback.
-                ThreadPool.QueueUserWorkItem(_ =>
+                if (transferredToFields)
                 {
-                    if (StopPlaybackIfCurrent(capturedOut))
-                    {
-                        PlaybackStopped?.Invoke(this, EventArgs.Empty);
-                    }
-                });
-            };
-
-            lock (_sync)
-            {
-                _playbackReader = reader;
-                _playbackOut = wasapiOut;
-                _isPlaying = true;
-                transferredToFields = true;
+                    StopPlaybackLocked();
+                }
+                else
+                {
+                    try { wasapiOut?.Dispose(); } catch { }
+                    try { reader?.Dispose(); } catch { }
+                }
+                throw;
             }
-
-            wasapiOut.Play();
-        }
-        catch
-        {
-            if (transferredToFields)
+            finally
             {
-                StopPlayback();
+                renderDevice.Dispose();
             }
-            else
-            {
-                try { wasapiOut?.Dispose(); } catch { }
-                try { reader?.Dispose(); } catch { }
-            }
-            throw;
-        }
-        finally
-        {
-            renderDevice.Dispose();
         }
     }
 
@@ -465,6 +509,14 @@ public sealed class VoiceprintRecorderService : IDisposable
     }
 
     public void StopPlayback()
+    {
+        lock (_playbackTransitionLock)
+        {
+            StopPlaybackLocked();
+        }
+    }
+
+    private void StopPlaybackLocked()
     {
         WasapiOut? wasapiOut;
         WaveFileReader? reader;
@@ -517,19 +569,30 @@ public sealed class VoiceprintRecorderService : IDisposable
         private readonly float[] _monoOut;
         private readonly AudioRingBuffer _outRing;
         private int _pendingRemainderBytes;
+        private int _pendingMonoStart;
+        private int _pendingMonoCount;
 
         public WavFileResamplingProvider(WaveFileReader reader, WaveFormat targetFormat)
         {
+            int srcRate = reader.WaveFormat.SampleRate;
+            int dstRate = targetFormat.SampleRate;
+            if (srcRate is < 4000 or > 384000 || dstRate is < 4000 or > 384000)
+            {
+                throw new InvalidDataException($"Unsupported WAV sample rate for playback ({srcRate} Hz -> {dstRate} Hz).");
+            }
+
             _reader = reader;
             WaveFormat = targetFormat;
-            _srcBlockAlign = Math.Max(1, reader.WaveFormat.BlockAlign);
-            _resampler = new StreamingResampler(reader.WaveFormat.SampleRate, targetFormat.SampleRate);
-            int rawBytes = Math.Max(4096, reader.WaveFormat.AverageBytesPerSecond / 10);
+            _srcBlockAlign = Math.Clamp(reader.WaveFormat.BlockAlign, 1, 256);
+            _resampler = new StreamingResampler(srcRate, dstRate);
+            _outRing = new AudioRingBuffer(Math.Clamp(dstRate, 16384, 524288));
+
+            int maxMonoFramesForRing = Math.Max(64, (int)Math.Min(4096, ((long)(_outRing.Capacity / 2) * srcRate) / Math.Max(1, dstRate)));
+            int rawBytes = Math.Clamp(reader.WaveFormat.AverageBytesPerSecond / 10, 4096, Math.Min(65536, maxMonoFramesForRing * _srcBlockAlign));
             int alignedBytes = Math.Max(_srcBlockAlign, (rawBytes / _srcBlockAlign) * _srcBlockAlign);
             _readBytes = new byte[alignedBytes];
-            _monoIn = new float[_readBytes.Length / _srcBlockAlign + 16];
-            _monoOut = new float[_resampler.GetMaxOutputSamples(_monoIn.Length) + 64];
-            _outRing = new AudioRingBuffer(Math.Max(8192, targetFormat.SampleRate));
+            _monoIn = new float[Math.Max(64, _readBytes.Length / _srcBlockAlign + 16)];
+            _monoOut = new float[Math.Min(_outRing.Capacity, _resampler.GetMaxOutputSamples(_monoIn.Length) + 64)];
         }
 
         public WaveFormat WaveFormat { get; }
@@ -542,45 +605,66 @@ public sealed class VoiceprintRecorderService : IDisposable
                 return 0;
             }
 
-            Span<float> outSpan = _monoOut.Length >= framesNeeded
-                ? _monoOut.AsSpan(0, framesNeeded)
-                : new float[framesNeeded];
+            int targetFrames = Math.Min(framesNeeded, _outRing.Capacity);
+            Span<float> outSpan = _monoOut.Length >= targetFrames
+                ? _monoOut.AsSpan(0, targetFrames)
+                : new float[targetFrames];
 
-            while (_outRing.AvailableRead < framesNeeded)
+            while (_outRing.AvailableRead < targetFrames)
             {
-                int bytesRead = _reader.Read(_readBytes, _pendingRemainderBytes, _readBytes.Length - _pendingRemainderBytes);
-                int totalAvailable = _pendingRemainderBytes + bytesRead;
-                int alignedBytes = (totalAvailable / _srcBlockAlign) * _srcBlockAlign;
-                if (alignedBytes <= 0)
+                if (_pendingMonoCount == 0)
                 {
-                    _pendingRemainderBytes = 0;
+                    int bytesRead = _reader.Read(_readBytes, _pendingRemainderBytes, _readBytes.Length - _pendingRemainderBytes);
+                    int totalAvailable = _pendingRemainderBytes + bytesRead;
+                    int alignedBytes = (totalAvailable / _srcBlockAlign) * _srcBlockAlign;
+                    if (alignedBytes <= 0)
+                    {
+                        _pendingRemainderBytes = 0;
+                        break;
+                    }
+
+                    int monoCount = WasapiPcmConverter.ReadMonoFloats(
+                        _readBytes.AsSpan(0, alignedBytes),
+                        _reader.WaveFormat,
+                        _monoIn);
+
+                    int remainder = totalAvailable - alignedBytes;
+                    if (remainder > 0)
+                    {
+                        Buffer.BlockCopy(_readBytes, alignedBytes, _readBytes, 0, remainder);
+                    }
+                    _pendingRemainderBytes = remainder;
+
+                    if (monoCount <= 0)
+                    {
+                        break;
+                    }
+
+                    _pendingMonoStart = 0;
+                    _pendingMonoCount = monoCount;
+                }
+
+                int availWrite = Math.Min(_outRing.AvailableWrite, _monoOut.Length);
+                if (availWrite <= 0)
+                {
                     break;
                 }
 
-                int monoCount = WasapiPcmConverter.ReadMonoFloats(
-                    _readBytes.AsSpan(0, alignedBytes),
-                    _reader.WaveFormat,
-                    _monoIn);
+                _resampler.Process(
+                    _monoIn.AsSpan(_pendingMonoStart, _pendingMonoCount),
+                    _monoOut.AsSpan(0, availWrite),
+                    out int consumed,
+                    out int produced);
 
-                int remainder = totalAvailable - alignedBytes;
-                if (remainder > 0)
-                {
-                    Buffer.BlockCopy(_readBytes, alignedBytes, _readBytes, 0, remainder);
-                }
-                _pendingRemainderBytes = remainder;
+                _pendingMonoStart += consumed;
+                _pendingMonoCount -= consumed;
 
-                if (monoCount <= 0)
-                {
-                    break;
-                }
-
-                int produced = _resampler.Process(_monoIn.AsSpan(0, monoCount), _monoOut);
                 if (produced > 0)
                 {
                     _outRing.Write(_monoOut.AsSpan(0, produced));
                 }
 
-                if (bytesRead <= 0)
+                if (consumed == 0 && produced == 0)
                 {
                     break;
                 }

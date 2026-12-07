@@ -473,8 +473,7 @@ public sealed class BrowserDiscoveryService
             bool hasTmInProfile = ChromiumTampermonkeyIds.Any(id =>
             {
                 string dir = Path.Combine(extensionsRoot, id);
-                return Directory.Exists(dir) &&
-                       Directory.EnumerateDirectories(dir).Any() &&
+                return HasAnySubdirectorySafe(dir) &&
                        !IsChromiumExtensionExplicitlyDisabled(profileDir, id);
             });
             if (!hasTmInProfile)
@@ -665,8 +664,7 @@ public sealed class BrowserDiscoveryService
             foreach (string tmId in ChromiumTampermonkeyIds)
             {
                 string tmDir = Path.Combine(extensionsRoot, tmId);
-                if (Directory.Exists(tmDir) &&
-                    Directory.EnumerateDirectories(tmDir).Any() &&
+                if (HasAnySubdirectorySafe(tmDir) &&
                     !IsChromiumExtensionExplicitlyDisabled(profileDir, tmId))
                 {
                     return true;
@@ -1048,11 +1046,27 @@ public sealed class BrowserDiscoveryService
         }
     }
 
+    private static bool HasAnySubdirectorySafe(string dir)
+    {
+        try
+        {
+            return Directory.Exists(dir) && Directory.EnumerateDirectories(dir).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static string? TryReadTextShared(string path)
     {
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length > 32 * 1024 * 1024)
+            {
+                return null;
+            }
             using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             return reader.ReadToEnd();
         }

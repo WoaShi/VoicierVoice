@@ -176,6 +176,23 @@ internal static class WasapiPcmConverter
             return 0;
         }
 
+        if (format.BitsPerSample == 8)
+        {
+            const float scale8 = 1f / 128f;
+            for (int f = 0; f < frameCount; f++)
+            {
+                int frameOffset = f * blockAlign;
+                float sum = 0f;
+                for (int c = 0; c < channels; c++)
+                {
+                    sum += (sourceBytes[frameOffset + c] - 128) * scale8;
+                }
+                destinationMono[f] = sum * invChannels;
+            }
+
+            return frameCount;
+        }
+
         if (format.BitsPerSample == 16)
         {
             const float scale16 = 1f / 32768f;
@@ -454,6 +471,21 @@ internal static class WasapiPcmConverter
             return;
         }
 
+        if (targetFormat.BitsPerSample == 8)
+        {
+            for (int f = 0; f < frameCount; f++)
+            {
+                float clamped = SanitizeAndClamp(sourceMono[f]);
+                byte pcm = (byte)Math.Clamp((int)MathF.Round(clamped * 127f) + 128, 0, 255);
+                int frameOffset = f * blockAlign;
+                for (int c = 0; c < channels; c++)
+                {
+                    destinationBytes[frameOffset + c] = pcm;
+                }
+            }
+            return;
+        }
+
         if (targetFormat.BitsPerSample == 16)
         {
             for (int f = 0; f < frameCount; f++)
@@ -502,7 +534,10 @@ internal static class WasapiPcmConverter
                     BinaryPrimitives.WriteInt32LittleEndian(destinationBytes.Slice(frameOffset + c * 4, 4), pcm);
                 }
             }
+            return;
         }
+
+        destinationBytes.Slice(0, frameCount * blockAlign).Clear();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]

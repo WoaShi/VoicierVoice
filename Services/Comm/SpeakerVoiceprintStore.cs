@@ -318,21 +318,27 @@ public static class SpeakerVoiceprintStore
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length > 32 * 1024 * 1024)
+            {
+                return false;
+            }
             using var waveReader = new WaveFileReader(fs);
             ISampleProvider reader = waveReader.ToSampleProvider();
-            int srcChannels = Math.Max(1, reader.WaveFormat.Channels);
+            int srcChannels = reader.WaveFormat.Channels;
             int srcRate = reader.WaveFormat.SampleRate;
-            if (srcRate <= 0)
+            if (srcRate is < 8000 or > 384000 || srcChannels is < 1 or > 16)
             {
                 return false;
             }
 
-            var monoList = new List<float>(Math.Max(MinValidSamples, srcRate * 5));
+            int maxMonoSamples = Math.Min(384000 * 60, srcRate * 60);
+            int initialCapacity = Math.Clamp(srcRate * 5, MinValidSamples, Math.Min(maxMonoSamples, 1024 * 1024));
+            var monoList = new List<float>(initialCapacity);
             float[] readBuf = new float[srcChannels * 2048];
             int samplesRead;
-            while ((samplesRead = reader.Read(readBuf, 0, readBuf.Length)) > 0)
+            while (monoList.Count < maxMonoSamples && (samplesRead = reader.Read(readBuf, 0, readBuf.Length)) > 0)
             {
-                int frames = samplesRead / srcChannels;
+                int frames = Math.Min(samplesRead / srcChannels, maxMonoSamples - monoList.Count);
                 for (int f = 0; f < frames; f++)
                 {
                     if (srcChannels == 1)

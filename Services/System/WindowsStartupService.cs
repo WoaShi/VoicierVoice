@@ -34,7 +34,7 @@ public static class WindowsStartupService
             }
 
             string? registeredExe = ExtractExecutablePathFromCommand(value);
-            if (!string.IsNullOrWhiteSpace(registeredExe) && !File.Exists(registeredExe))
+            if (string.IsNullOrWhiteSpace(registeredExe) || !File.Exists(registeredExe))
             {
                 return false;
             }

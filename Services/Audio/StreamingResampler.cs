@@ -73,8 +73,8 @@ public sealed class StreamingResampler
         _inputSampleRate = inputSampleRate;
         _outputSampleRate = outputSampleRate;
         _step = (double)inputSampleRate / outputSampleRate;
-        _isFastDecimate3 = inputSampleRate == outputSampleRate * 3;
-        _isFastInterpolate3 = outputSampleRate == inputSampleRate * 3;
+        _isFastDecimate3 = (long)inputSampleRate == (long)outputSampleRate * 3L;
+        _isFastInterpolate3 = (long)outputSampleRate == (long)inputSampleRate * 3L;
 
         int halfW;
         if (inputSampleRate > outputSampleRate)
