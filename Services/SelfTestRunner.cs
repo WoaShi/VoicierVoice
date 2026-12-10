@@ -718,7 +718,44 @@ public static class SelfTestRunner
                             throw new InvalidOperationException("VoiceCommService did not materialize speaker track for pref-clear test.");
                         }
 
-                        commSvcTest.UpdateSpeakerSettings(activeSnap.TrackKey, voxLockEnabled: true, platform: VoiceCommPlatform.Discord, speakerId: prefTestId, displayName: prefTestName);
+                        // Verify independent VoiceComm SV Gate toggle, tooltip reactivity, and decoupling from main mic SV Gate.
+                        bool prevMainSvGate = controller.Settings.VoxLockSvGateEnabled;
+                        try
+                        {
+                            controller.Settings.VoxLockSvGateEnabled = false;
+                            var activeVm = new CommSpeakerItemViewModel(commSvcTest, activeSnap);
+                            if (activeVm.CanToggleSvGate || string.IsNullOrWhiteSpace(activeVm.SvGateDisabledTooltip))
+                            {
+                                throw new InvalidOperationException("CommSpeakerItemViewModel should disable SV Gate before VoxLock is turned on.");
+                            }
+
+                            activeVm.VoxLockEnabled = true;
+                            if (!activeVm.CanToggleSvGate || activeVm.SvGateDisabledTooltip is not null)
+                            {
+                                throw new InvalidOperationException("CommSpeakerItemViewModel did not unlock SV Gate immediately after VoxLockEnabled=true.");
+                            }
+
+                            activeVm.SvGateEnabled = true;
+                            CommSpeakerSnapshot? afterSvOn = commSvcTest.GetPlatformState(VoiceCommPlatform.Discord)
+                                .Speakers.FirstOrDefault(s => string.Equals(s.TrackKey, activeSnap.TrackKey, StringComparison.Ordinal));
+                            if (afterSvOn is null || !afterSvOn.SvGateEnabled)
+                            {
+                                throw new InvalidOperationException("VoiceComm speaker SvGateEnabled failed to activate independently while main mic SV Gate was OFF.");
+                            }
+
+                            if (string.IsNullOrWhiteSpace(AppStrings.Current.VoiceCommVadStageHint) ||
+                                string.IsNullOrWhiteSpace(AppStrings.Current.VoiceCommVoxLockStageHint) ||
+                                string.IsNullOrWhiteSpace(AppStrings.Current.VoiceCommSvGateStageHint) ||
+                                string.IsNullOrWhiteSpace(AppStrings.Current.VoiceCommGtcrnStageHint))
+                            {
+                                throw new InvalidOperationException("One or more VoiceComm denoising info-badge hints are empty.");
+                            }
+                        }
+                        finally
+                        {
+                            controller.Settings.VoxLockSvGateEnabled = prevMainSvGate;
+                        }
+
                         commSvcTest.DeleteSpeakerVoiceprint(activeSnap.TrackKey, prefTestName, VoiceCommPlatform.Discord, "track:1");
                         if (SpeakerVoiceprintStore.HasVoiceprint(VoiceCommPlatform.Discord, prefTestId, prefTestName))
                         {
@@ -738,13 +775,13 @@ public static class SelfTestRunner
                             if (reconnectedSnap is not null) break;
                             await Task.Delay(30, cancellationToken);
                         }
-                        if (reconnectedSnap is null || reconnectedSnap.VoxLockEnabled)
+                        if (reconnectedSnap is null || reconnectedSnap.VoxLockEnabled || reconnectedSnap.SvGateEnabled)
                         {
-                            throw new InvalidOperationException($"Reconnected speaker after DeleteSpeakerVoiceprint unexpectedly restored VoxLockEnabled={reconnectedSnap?.VoxLockEnabled}.");
+                            throw new InvalidOperationException($"Reconnected speaker after DeleteSpeakerVoiceprint unexpectedly restored VoxLockEnabled={reconnectedSnap?.VoxLockEnabled}, SvGateEnabled={reconnectedSnap?.SvGateEnabled}.");
                         }
 
                         await wsPref.CloseAsync(WebSocketCloseStatus.NormalClosure, "Done", cancellationToken);
-                        Log("[PASS] CommSpeakerItemViewModel SpeakerId update & stale-ID DeleteSpeakerVoiceprint pref clearing verified");
+                        Log("[PASS] CommSpeakerItemViewModel SpeakerId update, independent SV Gate & stale-ID DeleteSpeakerVoiceprint pref clearing verified");
                     }
                     finally
                     {

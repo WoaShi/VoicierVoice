@@ -1,6 +1,7 @@
 <UserControl x:Class="VoiceLockStudio.Views.VoiceCommView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:VoiceLockStudio.Controls"
              xmlns:loc="clr-namespace:VoiceLockStudio.Services.Localization"
              xmlns:vm="clr-namespace:VoiceLockStudio.ViewModels">
     <Grid x:Name="VoiceCommRootHost">
@@ -655,19 +656,21 @@
                                     </StackPanel>
                                 </Grid>
 
-                                <!-- Bottom Row: 3 Denoising Options (Silero-VAD, VoxLock, GTCRN) -->
+                                <!-- Bottom Row: 4 Denoising Options (Silero-VAD, VoxLock, SV Gate, GTCRN) with Info Badges -->
                                 <Grid Grid.Row="1" Margin="54,12,0,0">
                                     <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,16,4">
                                             <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VadStageTitle}"
                                                        FontSize="12.5"
                                                        VerticalAlignment="Center"
                                                        Margin="0,0,8,0" />
                                             <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
                                                       IsChecked="{Binding VadEnabled, Mode=TwoWay}" />
+                                            <controls:InfoHintBadge Margin="5,0,0,0"
+                                                                    HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommVadStageHint}" />
                                         </StackPanel>
 
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,16,4">
                                             <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoxLockStageTitle}"
                                                        FontSize="12.5"
                                                        VerticalAlignment="Center"
@@ -677,15 +680,33 @@
                                                       IsEnabled="{Binding CanToggleVoxLock}"
                                                       ToolTipService.ShowOnDisabled="True"
                                                       ToolTip="{Binding VoxLockDisabledTooltip}" />
+                                            <controls:InfoHintBadge Margin="5,0,0,0"
+                                                                    HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommVoxLockStageHint}" />
                                         </StackPanel>
 
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,16,4">
+                                            <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommSvGateTitle}"
+                                                       FontSize="12.5"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,8,0" />
+                                            <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
+                                                      IsChecked="{Binding SvGateEnabled, Mode=TwoWay}"
+                                                      IsEnabled="{Binding CanToggleSvGate}"
+                                                      ToolTipService.ShowOnDisabled="True"
+                                                      ToolTip="{Binding SvGateDisabledTooltip}" />
+                                            <controls:InfoHintBadge Margin="5,0,0,0"
+                                                                    HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommSvGateStageHint}" />
+                                        </StackPanel>
+
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,8,4">
                                             <TextBlock Text="{Binding Source={x:Static loc:AppStrings.Current}, Path=GtcrnStageTitle}"
                                                        FontSize="12.5"
                                                        VerticalAlignment="Center"
                                                        Margin="0,0,8,0" />
                                             <CheckBox Style="{StaticResource FluentToggleSwitchStyle}"
                                                       IsChecked="{Binding GtcrnEnabled, Mode=TwoWay}" />
+                                            <controls:InfoHintBadge Margin="5,0,0,0"
+                                                                    HintText="{Binding Source={x:Static loc:AppStrings.Current}, Path=VoiceCommGtcrnStageHint}" />
                                         </StackPanel>
                                     </WrapPanel>
                                 </Grid>

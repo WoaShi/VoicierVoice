@@ -20,6 +20,7 @@ public sealed class VoiceLockController : IDisposable
     private readonly object _idleUnloadLock = new();
     private readonly object _saveDebounceLock = new();
     private readonly object _monitorDispatchLock = new();
+    private readonly object _svEmbedderInitLock = new();
     private bool _monitorDesiredEnabled;
     private bool _monitorDispatchRunning;
 
@@ -84,6 +85,46 @@ public sealed class VoiceLockController : IDisposable
     public VoiceprintProfileInfo? CurrentVoiceprint => _voxLockBackend.CurrentVoiceprint;
     public bool HasEnrolledVoiceprint => _voxLockBackend.HasEnrolledVoiceprint;
     public CampPlusEmbedder SharedSvEmbedder => _svEmbedder;
+
+    /// <summary>
+    /// Thread-safely initializes the shared CPU CAM++ speaker embedder on demand so VoiceComm tracks
+    /// can enable SV Gate independently even when the main microphone's SV Gate is disabled.
+    /// </summary>
+    public bool EnsureSharedSvEmbedderInitialized()
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (_svEmbedder.IsInitialized)
+        {
+            return true;
+        }
+
+        lock (_svEmbedderInitLock)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            if (_svEmbedder.IsInitialized)
+            {
+                return true;
+            }
+
+            try
+            {
+                _svEmbedder.Initialize(_modelsRootDirectory, _manifest);
+                return _svEmbedder.IsInitialized;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
 
     public string ActiveProviderSummary
     {
@@ -834,9 +875,9 @@ public sealed class VoiceLockController : IDisposable
 
         try
         {
-            if (!_svEmbedder.IsInitialized)
+            if (!EnsureSharedSvEmbedderInitialized())
             {
-                _svEmbedder.Initialize(_modelsRootDirectory, _manifest);
+                return;
             }
 
             if (_disposed)

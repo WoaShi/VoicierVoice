@@ -145,6 +145,9 @@ public sealed partial class CommSpeakerItemViewModel : ObservableObject
     private bool _voxLockEnabled;
 
     [ObservableProperty]
+    private bool _svGateEnabled;
+
+    [ObservableProperty]
     private double _volumePercent = 100.0;
 
     [ObservableProperty]
@@ -179,6 +182,12 @@ public sealed partial class CommSpeakerItemViewModel : ObservableObject
 
     [ObservableProperty]
     private string? _voxLockDisabledTooltip;
+
+    [ObservableProperty]
+    private bool _canToggleSvGate;
+
+    [ObservableProperty]
+    private string? _svGateDisabledTooltip;
 
     [ObservableProperty]
     private string _recordBarText = string.Empty;
@@ -320,6 +329,7 @@ public sealed partial class CommSpeakerItemViewModel : ObservableObject
             VadEnabled = s.VadEnabled;
             GtcrnEnabled = s.GtcrnEnabled;
             VoxLockEnabled = s.VoxLockEnabled;
+            SvGateEnabled = s.SvGateEnabled;
             VolumePercent = Math.Round(s.Volume * 100.0);
             VolumeText = $"{VolumePercent:0}%";
             IsMuted = s.IsMuted;
@@ -332,6 +342,7 @@ public sealed partial class CommSpeakerItemViewModel : ObservableObject
             bool voiceReady = s.HasSavedVoiceprint || s.IsVoiceprintEnrolled;
             CanToggleVoxLock = voiceReady && !isDomOnly;
             VoxLockDisabledTooltip = CanToggleVoxLock ? null : AppStrings.Current.VoiceCommVoxLockNeedsVoiceprintTooltip;
+            RefreshSvGateToggleState();
             CanRecordVoiceprint = !s.IsEnrolling && !isDomOnly;
             CanManualEnroll = !s.IsEnrolling && s.BufferedSpeechSeconds >= 1.5 && !isDomOnly;
             IsRecordingOrEnrolling = s.IsRecordingVoiceprint || s.IsEnrolling;
@@ -406,10 +417,31 @@ public sealed partial class CommSpeakerItemViewModel : ObservableObject
 
     partial void OnVoxLockEnabledChanged(bool value)
     {
+        RefreshSvGateToggleState();
         if (!_isHydrating)
         {
             _commService.UpdateSpeakerSettings(TrackKey, voxLockEnabled: value, platform: Platform, speakerId: SpeakerId, displayName: DisplayName);
         }
+    }
+
+    partial void OnSvGateEnabledChanged(bool value)
+    {
+        if (!_isHydrating)
+        {
+            _commService.UpdateSpeakerSettings(TrackKey, svGateEnabled: value, platform: Platform, speakerId: SpeakerId, displayName: DisplayName);
+        }
+    }
+
+    private void RefreshSvGateToggleState()
+    {
+        bool isDomOnly = TrackKey.StartsWith("dom:", StringComparison.Ordinal);
+        bool voiceReady = HasSavedVoiceprint || IsVoiceprintEnrolled;
+        CanToggleSvGate = voiceReady && !isDomOnly && VoxLockEnabled;
+        SvGateDisabledTooltip = CanToggleSvGate
+            ? null
+            : (!voiceReady || isDomOnly)
+                ? AppStrings.Current.VoiceCommSvGateNeedsVoiceprintTooltip
+                : AppStrings.Current.VoiceCommSvGateNeedsVoxLockTooltip;
     }
 
     partial void OnVolumePercentChanged(double value)

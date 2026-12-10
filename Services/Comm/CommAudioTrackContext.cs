@@ -42,7 +42,7 @@ public sealed class CommAudioTrackContext : IDisposable
     private readonly Func<ComputeBackend> _computeBackendResolver;
     private readonly Func<VoxLockModelVariant> _variantResolver;
     private readonly CampPlusEmbedder? _sharedSvEmbedder;
-    private readonly Func<bool>? _svGateEnabledResolver;
+    private readonly Func<bool>? _ensureSvEmbedderInitialized;
 
     private readonly object _dspLock = new();
     private readonly object _rollingLock = new();
@@ -89,12 +89,14 @@ public sealed class CommAudioTrackContext : IDisposable
     private int _vadInitInFlight;
     private int _gtcrnInitInFlight;
     private int _voxInitInFlight;
+    private int _svInitInFlight;
     private int _voxSwapInFlight;
     private int _voxReloadInFlight;
     private int _idleUnloadInFlight;
     private long _vadRetryAfterTick;
     private long _gtcrnRetryAfterTick;
     private long _voxRetryAfterTick;
+    private long _svRetryAfterTick;
     private readonly object _voxInitTaskLock = new();
     private Task<VoxLockOnnxBackend?>? _voxInitTask;
 
@@ -102,6 +104,8 @@ public sealed class CommAudioTrackContext : IDisposable
     private float _vadThreshold = 0.45f;
     private bool _gtcrnEnabled;
     private bool _voxLockEnabled;
+    private bool _svGateEnabled;
+    private float[]? _pendingSvSamples16k;
     private int _hangoverRemaining;
 
     // DSP continuity & idle-unload state (accessed on WorkerLoop / property setters)
@@ -180,7 +184,7 @@ public sealed class CommAudioTrackContext : IDisposable
         Func<VoxLockModelVariant> variantResolver,
         VoiceCommPlatform? platform = null,
         CampPlusEmbedder? sharedSvEmbedder = null,
-        Func<bool>? svGateEnabledResolver = null)
+        Func<bool>? ensureSvEmbedderInitialized = null)
     {
         TrackKey = trackKey;
         SessionId = sessionId;
@@ -194,7 +198,7 @@ public sealed class CommAudioTrackContext : IDisposable
         _computeBackendResolver = computeBackendResolver;
         _variantResolver = variantResolver;
         _sharedSvEmbedder = sharedSvEmbedder;
-        _svGateEnabledResolver = svGateEnabledResolver;
+        _ensureSvEmbedderInitialized = ensureSvEmbedderInitialized;
 
         _outputPlaybackRing = new AudioRingBuffer(OutputPlaybackRingCapacity);
         _outResampler.Configure(DspSampleRate, _playbackSampleRate);
@@ -305,6 +309,21 @@ public sealed class CommAudioTrackContext : IDisposable
         }
     }
 
+    public bool SvGateEnabled
+    {
+        get => Volatile.Read(ref _svGateEnabled);
+        set
+        {
+            bool prev = Volatile.Read(ref _svGateEnabled);
+            Volatile.Write(ref _svGateEnabled, value);
+            if (value && !prev)
+            {
+                Interlocked.Exchange(ref _svRetryAfterTick, 0);
+                TriggerEnsureSvGateProfileAsync();
+            }
+        }
+    }
+
     public float Volume
     {
         get => Volatile.Read(ref _volume);
@@ -407,10 +426,11 @@ public sealed class CommAudioTrackContext : IDisposable
             _checkedSavedKey = string.Empty;
 
             // Reset per-speaker DSP/mix controls so a new speaker sharing the same slot
-            // does not inherit the previous speaker's mute/volume/VAD/GTCRN settings
+            // does not inherit the previous speaker's mute/volume/VAD/GTCRN/SV-Gate settings
             // when the new speaker has no saved preferences.
             VadEnabled = false;
             GtcrnEnabled = false;
+            Volatile.Write(ref _svGateEnabled, false);
             Volume = 1.0f;
             IsMuted = false;
 
@@ -423,6 +443,7 @@ public sealed class CommAudioTrackContext : IDisposable
                 UpdateCpuVoxTrackRegistrationLocked(false);
                 oldSvGate = _svGate;
                 _svGate = null;
+                _pendingSvSamples16k = null;
                 _voxBuffersClean = true;
                 _voxLstmClean = true;
                 _consecutiveSilenceBlocks = 0;
@@ -507,6 +528,7 @@ public sealed class CommAudioTrackContext : IDisposable
         }
 
         Volatile.Write(ref _voxLockEnabled, false);
+        Volatile.Write(ref _svGateEnabled, false);
         Volatile.Write(ref _isVoiceprintEnrolled, false);
         Volatile.Write(ref _hasSavedVoiceprint, false);
         _checkedSavedKey = string.Empty;
@@ -520,6 +542,7 @@ public sealed class CommAudioTrackContext : IDisposable
             UpdateCpuVoxTrackRegistrationLocked(false);
             svToDispose = _svGate;
             _svGate = null;
+            _pendingSvSamples16k = null;
             _voxBuffersClean = true;
             _voxLstmClean = true;
             _consecutiveSilenceBlocks = 0;
@@ -972,7 +995,9 @@ public sealed class CommAudioTrackContext : IDisposable
 
             if (enrolled)
             {
-                SpeakerVerificationProfile? svProfile = TryBuildSvProfile(mono16kSamples, expectedEpoch);
+                bool needSvNow = Volatile.Read(ref _svGateEnabled);
+                SpeakerVerificationProfile? svProfile = TryBuildSvProfile(mono16kSamples, expectedEpoch, ensureEmbedder: needSvNow);
+                float[]? deferredSamples = svProfile is null ? (float[])mono16kSamples.Clone() : null;
                 lock (_dspLock)
                 {
                     if (!_disposed &&
@@ -981,6 +1006,7 @@ public sealed class CommAudioTrackContext : IDisposable
                     {
                         UpdateCpuVoxTrackRegistrationLocked(_voxStageBackend == ComputeBackend.Cpu && voxStage.IsSessionLoaded);
                         ApplySvProfileLocked(svProfile);
+                        _pendingSvSamples16k = deferredSamples;
                         Volatile.Write(ref _isVoiceprintEnrolled, true);
                         return true;
                     }
@@ -1159,7 +1185,8 @@ public sealed class CommAudioTrackContext : IDisposable
                 voxStage.EnrollVoiceprintFromSamples(samples16k)).ConfigureAwait(false);
             if (enrolled)
             {
-                SpeakerVerificationProfile? svProfile = TryBuildSvProfile(samples16k, expectedEpoch);
+                SpeakerVerificationProfile? svProfile = TryBuildSvProfile(samples16k, expectedEpoch, ensureEmbedder: true);
+                float[]? deferredSamples = svProfile is null ? (float[])samples16k.Clone() : null;
                 lock (_dspLock)
                 {
                     if (!_disposed &&
@@ -1167,7 +1194,9 @@ public sealed class CommAudioTrackContext : IDisposable
                         Volatile.Read(ref _voiceprintEpoch) == expectedEpoch)
                     {
                         UpdateCpuVoxTrackRegistrationLocked(_voxStageBackend == ComputeBackend.Cpu && voxStage.IsSessionLoaded);
+                        Volatile.Write(ref _svGateEnabled, true);
                         ApplySvProfileLocked(svProfile);
+                        _pendingSvSamples16k = deferredSamples;
                         Volatile.Write(ref _isVoiceprintEnrolled, true);
                         Volatile.Write(ref _voxLockEnabled, true);
                         Interlocked.Exchange(ref _voxDisabledSinceTick, 0);
@@ -1957,10 +1986,14 @@ public sealed class CommAudioTrackContext : IDisposable
 
             if (voxEngaged)
             {
-                bool svGateOn = _svGateEnabledResolver?.Invoke() ?? true;
+                bool svGateOn = Volatile.Read(ref _svGateEnabled);
                 if (_svGate is not null)
                 {
                     _svGate.IsEnabled = svGateOn;
+                }
+                else if (svGateOn)
+                {
+                    TriggerEnsureSvGateProfileAsync();
                 }
 
                 if (voxOverloadBypass)
@@ -2421,10 +2454,24 @@ public sealed class CommAudioTrackContext : IDisposable
         return MathF.Sqrt((float)(sumSq / samples.Length));
     }
 
-    private SpeakerVerificationProfile? TryBuildSvProfile(ReadOnlySpan<float> mono16kSamples, int expectedEpoch)
+    private SpeakerVerificationProfile? TryBuildSvProfile(ReadOnlySpan<float> mono16kSamples, int expectedEpoch, bool ensureEmbedder = false)
     {
         if (_disposed ||
             _sharedSvEmbedder is null ||
+            Volatile.Read(ref _voiceprintEpoch) != expectedEpoch)
+        {
+            return null;
+        }
+
+        if (!_sharedSvEmbedder.IsInitialized)
+        {
+            if (!ensureEmbedder || _ensureSvEmbedderInitialized is null || !_ensureSvEmbedderInitialized())
+            {
+                return null;
+            }
+        }
+
+        if (_disposed ||
             !_sharedSvEmbedder.IsInitialized ||
             Volatile.Read(ref _voiceprintEpoch) != expectedEpoch)
         {
@@ -2441,6 +2488,92 @@ public sealed class CommAudioTrackContext : IDisposable
         }
     }
 
+    private void TriggerEnsureSvGateProfileAsync()
+    {
+        if (_disposed ||
+            _sharedSvEmbedder is null ||
+            !Volatile.Read(ref _svGateEnabled) ||
+            Stopwatch.GetTimestamp() < Interlocked.Read(ref _svRetryAfterTick) ||
+            Interlocked.CompareExchange(ref _svInitInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+
+        lock (_dspLock)
+        {
+            if (_svGate is { HasProfile: true })
+            {
+                Interlocked.Exchange(ref _svInitInFlight, 0);
+                return;
+            }
+        }
+
+        int expectedEpoch = Volatile.Read(ref _voiceprintEpoch);
+        VoiceCommPlatform? platform = Platform;
+        string speakerId = SpeakerId;
+        string speakerName = DisplayName;
+
+        OnnxSessionFactory.BeginTrackedOrtActivity();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (_disposed ||
+                    !Volatile.Read(ref _svGateEnabled) ||
+                    Volatile.Read(ref _voiceprintEpoch) != expectedEpoch)
+                {
+                    return;
+                }
+
+                float[]? samples;
+                lock (_dspLock)
+                {
+                    if (_svGate is { HasProfile: true })
+                    {
+                        return;
+                    }
+                    samples = _pendingSvSamples16k;
+                }
+
+                if ((samples is null || samples.Length < DspSampleRate) &&
+                    SpeakerVoiceprintStore.TryLoadVoiceprint16k(platform, speakerId, speakerName, out float[] diskSamples))
+                {
+                    samples = diskSamples;
+                }
+
+                if (samples is null || samples.Length < DspSampleRate)
+                {
+                    return;
+                }
+
+                SpeakerVerificationProfile? svProfile = TryBuildSvProfile(samples, expectedEpoch, ensureEmbedder: true);
+                if (svProfile is null)
+                {
+                    Interlocked.Exchange(ref _svRetryAfterTick, Stopwatch.GetTimestamp() + StageInitBackoffTicks);
+                    return;
+                }
+
+                lock (_dspLock)
+                {
+                    if (!_disposed && Volatile.Read(ref _voiceprintEpoch) == expectedEpoch)
+                    {
+                        ApplySvProfileLocked(svProfile);
+                        _pendingSvSamples16k = null;
+                    }
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _svRetryAfterTick, Stopwatch.GetTimestamp() + StageInitBackoffTicks);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _svInitInFlight, 0);
+                OnnxSessionFactory.EndTrackedOrtActivity();
+            }
+        });
+    }
+
     private void ApplySvProfileLocked(SpeakerVerificationProfile? svProfile)
     {
         if (svProfile is null || _sharedSvEmbedder is null || !_sharedSvEmbedder.IsInitialized)
@@ -2452,7 +2585,7 @@ public sealed class CommAudioTrackContext : IDisposable
         }
 
         _svGate ??= new SpeakerVerificationGate(_sharedSvEmbedder, $"VoicierVoice-CommSV-{TrackSlot}", ThreadPriority.Normal);
-        _svGate.IsEnabled = _svGateEnabledResolver?.Invoke() ?? true;
+        _svGate.IsEnabled = Volatile.Read(ref _svGateEnabled);
         _svGate.SetProfile(svProfile);
     }
 
@@ -2527,6 +2660,7 @@ public sealed class CommAudioTrackContext : IDisposable
             {
                 _svGate?.Dispose();
                 _svGate = null;
+                _pendingSvSamples16k = null;
                 _voxLockStage?.Dispose();
                 _voxLockStage = null;
                 UpdateCpuVoxTrackRegistrationLocked(false);

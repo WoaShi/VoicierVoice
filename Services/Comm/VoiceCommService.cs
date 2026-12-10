@@ -26,7 +26,8 @@ public sealed record CommSpeakerSnapshot(
     double RecordingProgress = 0.0,
     double RecordedSeconds = 0.0,
     bool HasSavedVoiceprint = false,
-    bool IsPlayingVoiceprint = false);
+    bool IsPlayingVoiceprint = false,
+    bool SvGateEnabled = false);
 
 public sealed record CommPlatformRuntimeState(
     VoiceCommPlatform Platform,
@@ -51,6 +52,7 @@ public sealed class VoiceCommService : IDisposable
         public bool VadEnabled { get; set; }
         public bool GtcrnEnabled { get; set; }
         public bool VoxLockEnabled { get; set; }
+        public bool SvGateEnabled { get; set; }
         public float Volume { get; set; } = 1.0f;
         public bool IsMuted { get; set; }
     }
@@ -353,7 +355,8 @@ public sealed class VoiceCommService : IDisposable
                     RecordingProgress: ctx.RecordingProgress,
                     RecordedSeconds: ctx.RecordedSeconds,
                     HasSavedVoiceprint: ctx.HasSavedVoiceprint,
-                    IsPlayingVoiceprint: string.Equals(playingTrackKey, ctx.TrackKey, StringComparison.Ordinal)));
+                    IsPlayingVoiceprint: string.Equals(playingTrackKey, ctx.TrackKey, StringComparison.Ordinal),
+                    SvGateEnabled: ctx.SvGateEnabled));
             }
 
             // Also include any DOM-scraped non-self participants who are in channel and don't yet have an active track mapped
@@ -370,7 +373,7 @@ public sealed class VoiceCommService : IDisposable
                         ? $"dom:{session.SessionId:N}:{p.SpeakerId}"
                         : $"dom:{session.SessionId:N}:name:{p.DisplayName.Trim().ToLowerInvariant()}";
                     SpeakerUserPrefs? prefs = TryGetSpeakerPrefs(platform, p.SpeakerId, p.DisplayName);
-                    bool prefVad = false, prefGtcrn = false, prefVox = false, prefMuted = false;
+                    bool prefVad = false, prefGtcrn = false, prefVox = false, prefSvGate = false, prefMuted = false;
                     float prefVol = 1.0f;
                     if (prefs is not null)
                     {
@@ -379,6 +382,7 @@ public sealed class VoiceCommService : IDisposable
                             prefVad = prefs.VadEnabled;
                             prefGtcrn = prefs.GtcrnEnabled;
                             prefVox = prefs.VoxLockEnabled;
+                            prefSvGate = prefs.SvGateEnabled;
                             prefVol = prefs.Volume;
                             prefMuted = prefs.IsMuted;
                         }
@@ -404,7 +408,8 @@ public sealed class VoiceCommService : IDisposable
                         RecordingProgress: 0.0,
                         RecordedSeconds: 0.0,
                         HasSavedVoiceprint: SpeakerVoiceprintStore.HasVoiceprint(platform, p.SpeakerId, p.DisplayName),
-                        IsPlayingVoiceprint: string.Equals(playingTrackKey, domTrackKey, StringComparison.Ordinal)));
+                        IsPlayingVoiceprint: string.Equals(playingTrackKey, domTrackKey, StringComparison.Ordinal),
+                        SvGateEnabled: prefSvGate));
                 }
             }
         }
@@ -421,13 +426,15 @@ public sealed class VoiceCommService : IDisposable
         bool? isMuted = null,
         VoiceCommPlatform? platform = null,
         string? speakerId = null,
-        string? displayName = null)
+        string? displayName = null,
+        bool? svGateEnabled = null)
     {
         if (_trackContexts.TryGetValue(trackKey, out CommAudioTrackContext? ctx))
         {
             if (vadEnabled.HasValue) ctx.VadEnabled = vadEnabled.Value;
             if (gtcrnEnabled.HasValue) ctx.GtcrnEnabled = gtcrnEnabled.Value;
             if (voxLockEnabled.HasValue) ctx.VoxLockEnabled = voxLockEnabled.Value;
+            if (svGateEnabled.HasValue) ctx.SvGateEnabled = svGateEnabled.Value;
             if (volume.HasValue) ctx.Volume = volume.Value;
             if (isMuted.HasValue) ctx.IsMuted = isMuted.Value;
 
@@ -440,6 +447,7 @@ public sealed class VoiceCommService : IDisposable
                     ctx.VadEnabled,
                     ctx.GtcrnEnabled,
                     ctx.VoxLockEnabled,
+                    ctx.SvGateEnabled,
                     ctx.Volume,
                     ctx.IsMuted);
             }
@@ -462,6 +470,7 @@ public sealed class VoiceCommService : IDisposable
                     if (vadEnabled.HasValue) prefs.VadEnabled = vadEnabled.Value;
                     if (gtcrnEnabled.HasValue) prefs.GtcrnEnabled = gtcrnEnabled.Value;
                     if (voxLockEnabled.HasValue) prefs.VoxLockEnabled = voxLockEnabled.Value;
+                    if (svGateEnabled.HasValue) prefs.SvGateEnabled = svGateEnabled.Value;
                     if (volume.HasValue) prefs.Volume = Math.Clamp(volume.Value, 0f, 2f);
                     if (isMuted.HasValue) prefs.IsMuted = isMuted.Value;
                 }
@@ -511,6 +520,7 @@ public sealed class VoiceCommService : IDisposable
         bool vadEnabled,
         bool gtcrnEnabled,
         bool voxLockEnabled,
+        bool svGateEnabled,
         float volume,
         bool isMuted)
     {
@@ -531,6 +541,7 @@ public sealed class VoiceCommService : IDisposable
             prefs.VadEnabled = vadEnabled;
             prefs.GtcrnEnabled = gtcrnEnabled;
             prefs.VoxLockEnabled = voxLockEnabled;
+            prefs.SvGateEnabled = svGateEnabled;
             prefs.Volume = Math.Clamp(volume, 0f, 2f);
             prefs.IsMuted = isMuted;
         }
@@ -547,6 +558,7 @@ public sealed class VoiceCommService : IDisposable
                 namePrefs.VadEnabled = vadEnabled;
                 namePrefs.GtcrnEnabled = gtcrnEnabled;
                 namePrefs.VoxLockEnabled = voxLockEnabled;
+                namePrefs.SvGateEnabled = svGateEnabled;
                 namePrefs.Volume = Math.Clamp(volume, 0f, 2f);
                 namePrefs.IsMuted = isMuted;
             }
@@ -566,19 +578,21 @@ public sealed class VoiceCommService : IDisposable
             return;
         }
 
-        bool vad, gtcrn, vox, muted;
+        bool vad, gtcrn, vox, svGate, muted;
         float vol;
         lock (prefs)
         {
             vad = prefs.VadEnabled;
             gtcrn = prefs.GtcrnEnabled;
             vox = prefs.VoxLockEnabled;
+            svGate = prefs.SvGateEnabled;
             vol = prefs.Volume;
             muted = prefs.IsMuted;
         }
 
         ctx.VadEnabled = vad;
         ctx.GtcrnEnabled = gtcrn;
+        ctx.SvGateEnabled = svGate;
         ctx.VoxLockEnabled = vox;
         ctx.Volume = vol;
         ctx.IsMuted = muted;
@@ -755,6 +769,7 @@ public sealed class VoiceCommService : IDisposable
             lock (p1)
             {
                 p1.VoxLockEnabled = false;
+                p1.SvGateEnabled = false;
             }
         }
 
@@ -764,6 +779,7 @@ public sealed class VoiceCommService : IDisposable
             lock (p2)
             {
                 p2.VoxLockEnabled = false;
+                p2.SvGateEnabled = false;
             }
         }
     }
@@ -1065,7 +1081,7 @@ public sealed class VoiceCommService : IDisposable
                     () => _mainController.Settings.VoxLockVariant,
                     platform: session.Platform,
                     sharedSvEmbedder: _mainController.SharedSvEmbedder,
-                    svGateEnabledResolver: () => _mainController.Settings.VoxLockSvGateEnabled);
+                    ensureSvEmbedderInitialized: _mainController.EnsureSharedSvEmbedderInitialized);
                 created.VoiceprintStateChanged += OnTrackVoiceprintStateChanged;
                 try
                 {

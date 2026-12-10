@@ -98,6 +98,25 @@ public sealed class AppStrings : ObservableObject
     public string VoiceCommRecordBarPrompt => L("点击开始录制此人 5 秒音频以激活 VoxLock", "Click to record 5s of this person's voice to activate VoxLock");
     public string VoiceCommRecordBarEnrolling => L("正在提取声纹并激活 VoxLock...", "Extracting voiceprint & activating VoxLock...");
     public string VoiceCommVoxLockNeedsVoiceprintTooltip => L("请先点击下方按钮录制此人 5 秒音频以激活 VoxLock", "Click the button below to record 5s of this person's voice to activate VoxLock");
+    public string VoiceCommSvGateTitle => "SV Gate";
+    public string VoiceCommSvGateNeedsVoiceprintTooltip => L(
+        "请先点击下方按钮录制此人 5 秒音频并开启 VoxLock 后再启用 SV Gate",
+        "Record 5s of this person's voice below and enable VoxLock first to use SV Gate");
+    public string VoiceCommSvGateNeedsVoxLockTooltip => L(
+        "请先开启 VoxLock 后再启用 SV Gate",
+        "Enable VoxLock first to toggle SV Gate");
+    public string VoiceCommVadStageHint => L(
+        "基于 Silero-VAD 实时检测该成员的人声活动。对方未说话时自动静音门控并跳过下游推理，消除对方麦空载底噪与键盘杂音，同时大幅节省算力。",
+        "Detects this speaker's voice activity in real time with Silero-VAD. Mutes idle pauses and bypasses downstream models to cut idle mic hum/keyboard noise and save compute.");
+    public string VoiceCommVoxLockStageHint => L(
+        "依据已录制的 5 秒个人声纹，从该成员麦克风中锁相提取目标本人人声，有效抑制其身旁他人交谈或公放回声（需先录制此人 5 秒声纹）。",
+        "Uses the recorded 5-second voiceprint to isolate this speaker's voice and suppress nearby talkers or speaker echo from their microphone (requires recording their 5s voiceprint first).");
+    public string VoiceCommSvGateStageHint => L(
+        "独立控制此成员的 CAM++ 说话人声纹核验门禁（0 ms 额外音频延迟，需开启 VoxLock）。当对方身旁有他人在安静环境贴麦独白导致 VoxLock 放行时，约 200 ms 内自动衰减静音；该成员本人接管发言时快速恢复放行。",
+        "Independently controls the asynchronous CAM++ speaker verification gate for this speaker (0 ms extra audio latency; requires VoxLock). Automatically attenuates non-target solo close-mic speech within ~200 ms and restores output rapidly when the enrolled speaker speaks.");
+    public string VoiceCommGtcrnStageHint => L(
+        "超轻量 GTCRN 语音增强模型，深度清理该成员音轨中的残余风扇底噪、电流声与环境稳态噪声，提升人声清晰度。",
+        "Ultra-lightweight GTCRN speech enhancer that cleans residual fan noise, static hum, and steady background noise from this speaker's track.");
     public string FormatVoiceCommRecordingProgress(double recordedSeconds, double totalSeconds) =>
         L($"正在随音频流录制声纹... {recordedSeconds:0.0} / {totalSeconds:0.0} 秒（点击取消）",
           $"Recording voiceprint from stream... {recordedSeconds:0.0} / {totalSeconds:0.0} s (click to cancel)");
